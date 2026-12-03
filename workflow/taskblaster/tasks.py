@@ -88,14 +88,45 @@ def _fix_topology_includes(top_file, ff_abs_dir):
 
 
 def _update_topology_mol_count(top_file, mol_name, count):
-    """Update the molecule count in a GROMACS topology [ molecules ] section."""
+    """Update one molecule count in the GROMACS [ molecules ] section."""
     import re
+
     with open(top_file) as fh:
         content = fh.read()
-    pattern = rf'^(\s*{re.escape(mol_name)}\s+)\d+'
-    content = re.sub(pattern, rf'\g<1>{count}', content, flags=re.MULTILINE)
+
+    section_match = re.search(
+        r"(?ms)^(\s*\[\s*molecules\s*\].*?)(?=^\s*\[|\Z)",
+        content,
+    )
+    if section_match is None:
+        raise RuntimeError(
+            f"No [ molecules ] section found in topology: {top_file}"
+        )
+
+    section = section_match.group(1)
+    pattern = rf"^(\s*{re.escape(mol_name)}\s+)\d+\s*(?:;.*)?$"
+
+    updated_section, replacements = re.subn(
+        pattern,
+        rf"\g<1>{count}",
+        section,
+        flags=re.MULTILINE,
+    )
+
+    if replacements != 1:
+        raise RuntimeError(
+            f"Expected exactly one {mol_name!r} entry in the "
+            f"[ molecules ] section of {top_file}; found {replacements}"
+        )
+
+    updated_content = (
+        content[:section_match.start(1)]
+        + updated_section
+        + content[section_match.end(1):]
+    )
+
     with open(top_file, "w") as fh:
-        fh.write(content)
+        fh.write(updated_content)
 
 
 _WATERMODELS_DAT = """\
@@ -173,7 +204,7 @@ def prepare_system(project_root, molecule, forcefield, water_model, nmol, box_si
     ])
 
     # insert-molecules doesn't update the topology molecule count
-    _update_topology_mol_count("topol.top", "Other", nmol)
+    _update_topology_mol_count("topol.top", "Protein", nmol)
 
     # 1.4  Solvate with TIP4P water
     _run_gmx([
