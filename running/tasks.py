@@ -4,15 +4,21 @@ Thin wrappers around running/pipeline.py — the pipeline module is the single
 source of truth. Each task runs in its own TaskBlaster task directory (the CWD)
 and returns a dict of absolute paths that downstream tasks consume.
 
-Every task receives the *full* ``params`` dict so that ``results.json`` records
-the configuration actually used (not dataclass defaults). The TaskBlaster
-repository must point at this module: ``.taskblaster/pymodule`` = ``tasks``.
+Each task receives only the parameters its output depends on (see
+``workflow.py``), so changing one setting conflicts only the tasks it affects.
+Settings that do not change the science are NOT task inputs; they come from the
+worker's environment:
+
+    SQUIP_NTOMP            OpenMP threads for mdrun      (default: RunConfig.ntomp)
+    SQUIP_DISK_BUDGET_GB   production disk budget in GB  (default: RunConfig.disk_budget_gb)
+
+The project root is taken from this file's location. The TaskBlaster repository
+must point at this module: ``.taskblaster/pymodule`` = ``tasks``.
 """
 
 import logging
 import os
 import sys
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -31,7 +37,10 @@ def tb_init_repo(root, read_only=False):
 
 def _cfg(params):
     p = dict(params)
-    p["project_root"] = Path(p["project_root"])
+    if "SQUIP_NTOMP" in os.environ:
+        p["ntomp"] = int(os.environ["SQUIP_NTOMP"])
+    if "SQUIP_DISK_BUDGET_GB" in os.environ:
+        p["disk_budget_gb"] = float(os.environ["SQUIP_DISK_BUDGET_GB"])
     return pipeline.RunConfig(**p)
 
 

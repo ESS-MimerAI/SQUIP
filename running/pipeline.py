@@ -233,7 +233,7 @@ def _set_solute_count(top, count):
     raise RuntimeError(f"No [ molecules ] entry found in {top}")
 
 
-def _energy_average(edr, term, begin_ps):
+def _energy_series(edr, term, begin_ps):
     xvg = Path(edr).parent / f"{term.lower()}.xvg"
     _run_gmx(["energy", "-f", str(edr), "-o", str(xvg), "-b", str(begin_ps)],
              input_text=f"{term}\n0\n")
@@ -241,7 +241,33 @@ def _energy_average(edr, term, begin_ps):
             if l.strip() and not l.startswith(("#", "@"))]
     if not vals:
         raise RuntimeError(f"gmx energy produced no data for {term} in {edr}")
+    return vals
+
+
+def _energy_average(edr, term, begin_ps):
+    vals = _energy_series(edr, term, begin_ps)
     return sum(vals) / len(vals)
+
+
+def _provenance(project_root):
+    """Code and tool versions, recorded in results.json for the collector."""
+    def _out(cmd, cwd=None):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd,
+                                  timeout=30).stdout
+        except Exception:
+            return ""
+    prov = {"git_commit": _out(["git", "rev-parse", "HEAD"], project_root).strip() or None,
+            "git_dirty": bool(_out(["git", "status", "--porcelain", "-uno"],
+                                   project_root).strip())}
+    m = re.search(r"GROMACS version:\s+(\S+)", _out([_find_gmx(), "--version"]))
+    prov["gromacs"] = m.group(1) if m else None
+    for mod in ("dynasor", "MDAnalysis", "numpy", "scipy"):
+        try:
+            prov[mod] = __import__(mod).__version__
+        except Exception:
+            prov[mod] = None
+    return prov
 
 
 def _add_scripts_sqw_to_path(project_root):
@@ -563,22 +589,36 @@ def production_md(cfg, workdir, npt_result, n_atoms, force=False):
         _run_gmx(["grompp", "-f", "prod.mdp", "-c", str(workdir / "reequil.gro"),
                   "-t", str(workdir / "reequil.cpt"), "-p", npt_result["top"],
                   "-o", "prod.tpr", "-maxwarn", "0"], cwd=workdir)
+        # Fail fast: catch a wrong box before spending hours on mdrun.
+        _assert_box(prod_tpr, box)
         _mdrun(workdir / "prod", workdir, cfg.ntomp)
 
-    _production_gate(cfg, workdir, n_atoms)
+    gate = _production_gate(cfg, workdir, n_atoms, box)
     xtc = workdir / "prod.xtc"
     logger.info("Production complete: %s (%.2f GB)", xtc, xtc.stat().st_size / 1e9)
     return {"xtc": str(xtc), "tpr": str(prod_tpr),
             "gro": str(workdir / "prod.gro"), "cpt": str(prod_cpt),
             "edr": str(workdir / "prod.edr"), "top": npt_result["top"],
-            "box_nm": box}
+            "box_nm": box, **gate}
 
 
-def _production_gate(cfg, workdir, n_atoms):
+def _assert_box(tpr, mean_box_nm, atol=1e-3):
+    """Hard check: the production box must equal the intended mean NPT box."""
+    import MDAnalysis as mda
+    box = mda.Universe(str(tpr)).dimensions[:3] / 10.0
+    if not np.allclose(box, np.asarray(mean_box_nm), atol=atol):
+        raise RuntimeError(
+            f"Production box {box.tolist()} nm != mean NPT box "
+            f"{list(mean_box_nm)} nm (atol {atol} nm) — wrong state point")
+    logger.info("Box check OK: %s nm", [f"{v:.5f}" for v in box])
+
+
+def _production_gate(cfg, workdir, n_atoms, mean_box_nm):
     import MDAnalysis as mda
     log = (workdir / "prod.log").read_text()
     if "Finished mdrun on rank" not in log:
         raise RuntimeError("Production mdrun did not finish cleanly (truncated trajectory?)")
+    _assert_box(workdir / "prod.tpr", mean_box_nm)
     u = mda.Universe(str(workdir / "prod.tpr"), str(workdir / "prod.xtc"))
     n_frames = len(u.trajectory)
     expected = cfg.nsteps_prod // cfg.nstxout_compressed + 1
@@ -589,6 +629,22 @@ def _production_gate(cfg, workdir, n_atoms):
     logger.info("Production: %d frames, mean T (2nd half) %.2f K", n_frames, t_avg)
     if abs(t_avg - cfg.temperature) > 5.0:
         raise RuntimeError(f"Production temperature {t_avg:.2f} K off target by >5 K")
+    # Full-run mean pressure: the mean is well-determined at production length
+    # (SEM a few bar at 10 ns), so +/-50 bar catches a wrong-density state point.
+    # The tolerance widens to 4 x SEM so short or small test runs, where the
+    # mean is not yet determined, do not false-trip.
+    p = np.asarray(_energy_series(workdir / "prod.edr", "Pressure", begin_ps=0))
+    p_avg = float(p.mean())
+    p_sem = float(p.std(ddof=1) / np.sqrt(len(p))) if len(p) > 1 else float("inf")
+    p_tol = max(50.0, 4.0 * p_sem)
+    logger.info("Production mean pressure (full run): %.1f +/- %.1f bar "
+                "(tolerance %.0f bar)", p_avg, p_sem, p_tol)
+    if abs(p_avg - 1.0) > p_tol:
+        raise RuntimeError(
+            f"Production mean pressure {p_avg:.1f} bar outside 1 +/- {p_tol:.0f} bar — "
+            "wrong state point (check box/density equilibration)")
+    return {"mean_T_K": float(t_avg), "mean_P_bar": p_avg, "sem_P_bar": p_sem,
+            "n_frames": n_frames}
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +866,7 @@ def analyze_results(cfg, workdir, sqw_result):
         "f_incoh_t0_expected": f0_expected,
         "sqw": {k: v for k, v in sqw_result.items() if not k.endswith("_npz")},
         "arrays_npz": arrays,
+        "provenance": _provenance(cfg.project_root),
     }
     results_path = workdir / "results.json"
     _write(results_path, json.dumps(results, indent=2, default=_json_default))

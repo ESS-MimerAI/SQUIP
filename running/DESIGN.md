@@ -20,8 +20,9 @@ box** (user decision). See [Changes from the review](#changes-from-the-review).
 | File | Role |
 |------|------|
 | `pipeline.py` | Single source of truth: 7 stage functions + plain-Python CLI with per-stage resume, disk guards, checkpoint restart. |
-| `tasks.py` | TaskBlaster task functions — thin wrappers; each receives the full `params` dict. |
-| `workflow.py` | TaskBlaster workflow (`SQUIPBenchmark`, 7 chained tasks). |
+| `tasks.py` | TaskBlaster task functions — thin wrappers; each receives only the params its output depends on. Threads / disk budget come from `SQUIP_NTOMP` / `SQUIP_DISK_BUDGET_GB`. |
+| `workflow.py` | TaskBlaster series definition: `STATE_POINTS` × `ANALYSES`, workflows `SQUIPSimulation` (5 tasks) and `SQUIPAnalysis` (2 tasks). |
+| `collect_results.py` | Gathers every `results.json` under `runs/` and `tree/` into one table / CSV. |
 | `tb.sh` | Runs the `tb` CLI with this directory on `PYTHONPATH` (flat layout). |
 | `constraints.txt` | pip constraint pinning `dynasor==2.4`. |
 | `.gitignore` | Keeps `runs/`, `tree/`, `.taskblaster/`, `__pycache__/` out of git. |
@@ -148,11 +149,21 @@ the NPT trajectory → `mean_box_nm`.
 ### Stage 5 — `production_md` (NVT, disk-guarded, restartable)
 Disk preflight (raw must fit budget + free + 5 GB margin). Scale the final NPT
 frame **affinely to the mean box**, brief 20 ps NVT re-equil, then **NVT
-production** (`pcoupl = no`, V-rescale τ_T 0.5, `gen_vel no`).
-**Restart:** if `prod.cpt` exists, `mdrun -cpi prod.cpt` (no fresh grompp).
+production** (`pcoupl = no`, V-rescale τ_T 0.5, `gen_vel no`). The re-equil
+grompp uses `-c scaled.gro` **without `-t`** (a checkpoint box would override the
+scaled box — bug §12.6); the gro carries positions, velocities and the mean box.
+**Fail-fast box check:** immediately after the production grompp, assert
+`prod.tpr` box == `mean_box_nm` (atol 1e-3 nm) *before* mdrun, so a wrong box is
+caught in seconds, not after hours.
+**Restart:** continue with `mdrun -cpi` only if `prod.cpt` is **incomplete**
+(frame count < expected); a complete checkpoint triggers a fresh run (§12.2).
 **Post-production gate (hard):** `prod.log` contains "Finished mdrun on rank";
-frame count ≈ nsteps/nstxout + 1; mean T (2nd half) within ±5 K. This catches a
-SIGTERM-truncated trajectory that exits 0.
+frame count ≈ nsteps/nstxout + 1; mean T (2nd half) within ±5 K; `prod.tpr` box ==
+mean box; **full-run mean pressure within 1 ± 50 bar**. The box + pressure checks
+catch a wrong-density state point (e.g. the −76 and −205 bar bugs) that completion
+/ frame-count / temperature alone would miss — essential for unattended
+TaskBlaster runs. (The pressure mean is well-determined: SEM ≈ 2 bar at 10 ns, so
+±50 bar does not false-trip on a correct run.)
 
 ### Stage 6 — `compute_sqw`
 Dynasor reads `prod.xtc` **directly** (constant NVT cell — no conditioning).
@@ -209,9 +220,14 @@ running/runs/glycine_amber99sb_tip4pew_300K/
 
 ### TaskBlaster
 ```
-running/.taskblaster/      # ./tb.sh init tasks  (pymodule = tasks)
-running/tree/<task>/       # one dir per task
+running/.taskblaster/                    # ./tb.sh init tasks  (pymodule = tasks)
+running/tree/<tag>/prepare_system … production_md     # one subtree per state point
+running/tree/<tag>/<analysis>/compute_sqw
+running/tree/<tag>/<analysis>/analyze_results         # results.json, plots
 ```
+`<tag>` = e.g. `glycine_amber99sb_tip4pew_300K`; `<analysis>` = a key of
+`ANALYSES` in `workflow.py` (`all`, `solute`). Every analysis of a state point
+depends on the same `production_md`, so a new selection never repeats the MD.
 
 ---
 
@@ -240,12 +256,31 @@ Overrides: `--ntomp 4`, `--prod-ns 1` (timing slice), `--selection "not resname 
 ```bash
 conda activate squip
 cd running
-./tb.sh init tasks
-./tb.sh workflow workflow.py
-./tb.sh run .
+./tb.sh init tasks                       # first time only
+./tb.sh workflow workflow.py             # (re-)register after editing the lists
+SQUIP_NTOMP=12 nohup ./tb.sh run tree > tb_run.log 2>&1 &    # one detached worker
 ./tb.sh ls
+python collect_results.py --csv summary.csv
 ```
-Recovery: `./tb.sh unrun tree/production_md --force` resets that task and downstream.
+- **Defining the series:** edit `STATE_POINTS` (RunConfig overrides per point) and
+  `ANALYSES` (selection / q-settings) in `workflow.py`, then re-register.
+- **Task inputs are per-stage subsets** (`STAGE_PARAMS`), so a changed q-setting
+  or selection conflicts only that analysis' two tasks; a changed temperature
+  conflicts from `nvt_equilibrate` down. `ntomp` and the disk budget are not
+  inputs (environment variables), so changing them conflicts nothing.
+- **One worker runs tasks serially.** Run a second worker only on an otherwise
+  idle machine, and not while two productions could start together: the disk
+  preflight is per task and does not reserve space.
+- **Recovery:** `./tb.sh unrun tree/<tag>/production_md --force` resets that task
+  and everything downstream. `unrun` keeps the files, so an *interrupted*
+  production continues from `prod.cpt`; after an upstream change delete
+  `prod.*` in that directory by hand first.
+- **Unattended safety:** production fails hard if the `prod.tpr` box differs
+  from the mean NPT box or the full-run mean pressure is outside
+  1 ± max(50 bar, 4×SEM).
+- `results.json` records git commit and GROMACS/dynasor/MDAnalysis versions
+  (`provenance`). `running/` is untracked, so the commit does not yet identify
+  the pipeline code itself — commit `running/` before the series.
 
 ---
 
