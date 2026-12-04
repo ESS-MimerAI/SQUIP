@@ -12,6 +12,8 @@ outputs = `S(q,ω)` / `F(q,t)` arrays (`.npz`) and `D` (in `results.json`).
 The two blocking problems it found (Dynasor cost, stage-8 gates) and the
 correctness/robustness items are fixed; production is now **NVT at the mean NPT
 box** (user decision). See [Changes from the review](#changes-from-the-review).
+A second review (`REVIEW.md`) found the defects fixed in §12.7–12.9 and the
+stale or wrong statements corrected throughout this version.
 
 ---
 
@@ -23,14 +25,19 @@ box** (user decision). See [Changes from the review](#changes-from-the-review).
 | `tasks.py` | TaskBlaster task functions — thin wrappers; each receives only the params its output depends on. Threads / disk budget come from `SQUIP_NTOMP` / `SQUIP_DISK_BUDGET_GB`. |
 | `workflow.py` | TaskBlaster series definition: `STATE_POINTS` × `ANALYSES`, workflows `SQUIPSimulation` (5 tasks) and `SQUIPAnalysis` (2 tasks). |
 | `collect_results.py` | Gathers every `results.json` under `runs/` and `tree/` into one table / CSV. |
+| `refit_d.py` | Re-fits D from the Γ(q) tables in existing `results.json` files, with and without the q = 0 bin (§12.7). |
 | `tb.sh` | Runs the `tb` CLI with this directory on `PYTHONPATH` (flat layout). |
+| `prod.sh` | The TaskBlaster command sequence used on the workstation. |
 | `constraints.txt` | pip constraint pinning `dynasor==2.4`. |
 | `.gitignore` | Keeps `runs/`, `tree/`, `.taskblaster/`, `__pycache__/` out of git. |
 | `DESIGN.md` | This document. |
 | `DESIGN_ANALYSIS_CC.md` | The external review (kept for reference). |
+| `REVIEW.md` | The second review of this document and the scripts. |
 
 The validated analysis code in `scripts/sqw/` is **imported, not duplicated**.
-No repository file outside `running/` was modified.
+One repository file outside `running/` was modified:
+`scripts/sqw/extract_linewidths.py` (`fit_diffusion_coefficient` now excludes
+the q = 0 bin, §12.7).
 
 ---
 
@@ -69,15 +76,18 @@ unpinned — always install with `-c running/constraints.txt`.
 | Dynasor window | 60 ps = 600 frames | Characteristic resolution ~2π/W ≈ 0.069 meV; **grid spacing** π/(W·dt) ≈ 0.034 meV (both stated; they are different quantities). |
 | Dynasor window step | **= window_size (non-overlapping)** | ~166 windows. The incoherent kernel is O(windows×lags×atoms×q); overlapping windows multiply its cost. Exposed as `--window-step`. |
 | q-points | q_max 2.5 Å⁻¹, **≤ 500 points**, 30 bins | ~17 points/bin. Cost is linear in q-points; 5000 was the dominant cost. Exposed as `--max-q-points`. |
-| mdrun | `-ntmpi 1 -ntomp 12`, seed 20261203 | User thread choice; seed recorded for reproducibility. |
-| Disk budget | 40 GB | NVT writes one trajectory: ≈ 7.45 GB (no 4× conditioning peak). |
+| mdrun | `-ntmpi 1 -ntomp 12`, seed 20261203 | User thread choice. The seed drives `insert-molecules`, `gen_seed` and, per MD stage, `ld-seed` (thermostat/barostat noise; §12.9). Multi-threaded mdrun is still not bitwise reproducible. |
+| Disk budget | 40 GB | NVT writes one trajectory: ≈ 7.2 GB (no 4× conditioning peak). |
 
 ### Dynasor cost (measured, not estimated)
 
 The incoherent part is recomputed inside `calc_corr` for **every (window, lag)
 pair** (`dynasor/correlation_functions.py`), so its cost is
 `windows × lags × atoms × q-points`; the coherent part is `frames × atoms × q`.
-Micro-benchmark of the `calc_rho_q` kernel at 15,680 atoms (under load ≈ 27):
+Micro-benchmark of the `calc_rho_q` kernel at 15,680 atoms (under load ≈ 27).
+15,680 is the non-virtual atom count of the earlier ~20,740-atom estimate; the
+real system has 15,104, so these figures are ~4% high. The measured 1 ns slice
+(§8) supersedes them.
 
 | Config | Incoherent | Coherent |
 |--------|-----------|----------|
@@ -102,7 +112,8 @@ single trajectory (NVT → no whole/centre/fixed copies). Plus ≲ 1 GB small fi
 ### Compute estimate
 
 58–101 ns/day CPU-only → 10 ns ≈ 2.4–4.1 h MD on an idle machine (longer under
-load), plus ~1.6 h Dynasor. EM + equilibration ≈ 15–25 min.
+load), plus ≈ 47 min Dynasor (extrapolated from the measured 1 ns slice, §8; the
+micro-benchmark above gave ~1.6 h under load). EM + equilibration ≈ 15–25 min.
 
 ### Aliasing (not just band-limiting)
 
@@ -119,7 +130,9 @@ at 20–30 fs. State this next to any published spectra.
 
 MDPs are generated in-code (parameterised by T/length/cadence), mirroring
 `inputs/mdp/*.mdp` minus the obsolete `ns_type`. `grompp -maxwarn 0` everywhere
-except the ions step (`-maxwarn 1`).
+except the ions step (`-maxwarn 1`). Every MD stage sets `ld-seed = seed + k`
+(k = 0 NVT, 1 NPT, 2 re-equil, 3 production), so thermostat and barostat noise
+follow from the recorded seed and no two stages share a noise stream (§12.9).
 
 ### Stage 1 — `prepare_system`
 Copy `amber99sb-ildn.ff/` **and `residuetypes.dat`** (ZGLY) into the stage dir.
@@ -155,8 +168,12 @@ scaled box — bug §12.6); the gro carries positions, velocities and the mean b
 **Fail-fast box check:** immediately after the production grompp, assert
 `prod.tpr` box == `mean_box_nm` (atol 1e-3 nm) *before* mdrun, so a wrong box is
 caught in seconds, not after hours.
-**Restart:** continue with `mdrun -cpi` only if `prod.cpt` is **incomplete**
-(frame count < expected); a complete checkpoint triggers a fresh run (§12.2).
+**Restart:** a fresh run first writes `prod_inputs.json` (production params incl.
+seed, mean box, SHA-256 of `npt.gro` and `topol.top`). Continue with `mdrun -cpi`
+only if `prod.cpt` is **incomplete** (frame count < expected) **and**
+`prod_inputs.json` matches the current inputs. A complete checkpoint (§12.2) or
+different/unrecorded inputs (§12.8) trigger a fresh run that deletes the old
+`prod.*`.
 **Post-production gate (hard):** `prod.log` contains "Finished mdrun on rank";
 frame count ≈ nsteps/nstxout + 1; mean T (2nd half) within ±5 K; `prod.tpr` box ==
 mean box; **full-run mean pressure within 1 ± 50 bar**. The box + pressure checks
@@ -174,22 +191,30 @@ appended to the arrays npz (the repo helper discards it). Records
 `f_incoh_t0_expected = N_selected / N_total` (dynasor normalises by `traj.n_atoms`,
 which includes the excluded virtual sites). **Gate (hard):** window < frames.
 Outputs `{prefix}_sqw_{raw,averaged,neutron,arrays}.npz`; prefix includes water
-model and a selection tag so variants never collide.
+model and a selection tag: none for all atoms, `_solute` for `not resname SOL`,
+and `_sel` for **any** other selection. In the plain-Python runner two custom
+selections therefore overwrite each other's npz, and `07_analyze_results/` and
+`manifest.json` hold only the latest selection. Run each selection in its own
+`--run-dir`, or use the TaskBlaster `ANALYSES` layout (one subdirectory per
+analysis), where variants do not collide.
 
 ### Stage 7 — `analyze_results`
 1. `validate_sqw` report + checks:
    - **hard:** `F_incoh(q,0)` matches `N_selected/N_total` (±5% rel) — *not* ≈ 1
      (it is 0.756 for TIP4P-Ew, 1.0 for 3-site, lower for 5-site); q-range covers
-     QENS (min < 0.3, max > 2.0 Å⁻¹).
+     QENS (min < 0.3, max > 2.0 Å⁻¹), evaluated on q > 1e-6 Å⁻¹ so the q = 0
+     bin cannot satisfy it trivially.
    - **soft:** S_coh/S_incoh mostly non-negative (`min > −0.01×max` per bin).
      S(q,ω) is the FFT of a truncated, noisy F(q,t), so negative lobes are
      expected (repo STEP3.md allows them; the planted-truth output itself has
      minima −2.25/−0.94). Recorded, not fatal.
 2. Γ(q) from single-exponential fits of F_incoh(q,t) over 0.1–30 ps, for **both**
    the number-weighted total and **H-only** (`Fqt_incoh_H`).
-3. D from Γ = ħ D q² (0 < q < 1 Å⁻¹), **q never divided by 2π** (the historical
-   (2π)² bug; planted-truth positive controls guard it). D error from the polyfit
-   covariance (fit scatter only — *not* a full statistical block error).
+3. D from Γ = ħ D q² (1e-6 < q < 1 Å⁻¹), **q never divided by 2π** (the historical
+   (2π)² bug; planted-truth positive controls guard it). The lower bound removes
+   dynasor's q = 0 bin, whose centre can round to ~+1e-17 and whose Γ is 0
+   (§12.7). D error from the polyfit covariance (fit scatter only — *not* a full
+   statistical block error).
 4. **Yeh–Hummer** finite-size correction reported (ξ = 2.837297, η ≈ 0.7 mPa·s
    assumed; ≈ +0.17e-5 cm²/s for 5.4 nm at 300 K). Keep box size fixed across the
    series.
@@ -248,7 +273,14 @@ Overrides: `--ntomp 4`, `--prod-ns 1` (timing slice), `--selection "not resname 
   params match. Changing `--ntomp`/`--disk-budget-gb` invalidates nothing;
   changing `--selection`/`--window-ps`/q-settings re-runs only stages 6–7 (the MD
   is reused); changing `--temperature`/`--prod-ns` re-runs from the affected stage
-  down. `--force` re-runs everything.
+  down (with the default run-dir a new temperature is a new directory, since the
+  tag includes T). A re-run production never continues a checkpoint made from
+  other inputs (§12.8). `--force` re-runs everything.
+- **Code changes are not detected** (§12.5): to re-run only the analysis after an
+  analysis-code change, delete `07_analyze_results/results.json`; the next run
+  re-runs stage 7 alone. Exception: run-dirs created before the §12.9 change
+  re-run from stage 4 instead (their manifest lacks `seed` for stages 4–5); for
+  those, use `refit_d.py` to re-fit D.
 - **Monitor:** `tail -f running/runs/*/05_production_md/prod.mdrun.out`, `df -h .`.
 - **Outputs:** `07_analyze_results/results.json` (D), `06_compute_sqw/*.npz`, plots.
 
@@ -273,8 +305,9 @@ python collect_results.py --csv summary.csv
   preflight is per task and does not reserve space.
 - **Recovery:** `./tb.sh unrun tree/<tag>/production_md --force` resets that task
   and everything downstream. `unrun` keeps the files, so an *interrupted*
-  production continues from `prod.cpt`; after an upstream change delete
-  `prod.*` in that directory by hand first.
+  production continues from `prod.cpt` if `prod_inputs.json` still matches; after
+  an upstream change it does not match and production starts fresh, so no hand
+  deletion is needed (§12.8).
 - **Unattended safety:** production fails hard if the `prod.tpr` box differs
   from the mean NPT box or the full-run mean pressure is outside
   1 ± max(50 bar, 4×SEM).
@@ -303,7 +336,7 @@ recorded seeds) — the reported polyfit error is fit scatter only; see roadmap.
 Verified on this machine:
 - `squip` env; all imports OK.
 - **Repo test suite 9/9** with dynasor 2.4 (incl. the planted-truth diffusion gate).
-- `--dry-run`: NVT, 7 stages, 7.45 GB single trajectory.
+- `--dry-run`: NVT, 7 stages, 7.19 GB single trajectory (19,972 atoms).
 - TaskBlaster registration: 7 tasks, correct dependencies.
 - **End-to-end miniature smoke run** (2.6 nm, 6 glycine, 50 ps NVT, 4 threads):
   stages 1–7 complete; hard gates pass; F₀ = 0.7566 matches expected;
@@ -325,10 +358,15 @@ Verified on this machine:
 
 Extrapolation to 10 ns: MD ≈ 2.4 h, **Dynasor ≈ 47 min** (cost ×10 in both frames
 and windows). Mean NPT box ≈ 5.298 nm; production mean T = 300.31 K, full-run
-pressure **−0.7 bar** (≈ 1 bar within the ±159 bar noise). These are the
-**post-fix** numbers (see §12 — the first slice ran at a wrong box, −76 bar).
+pressure **−0.7 bar** (≈ 1 bar within the ±159 bar noise). These are the numbers
+after the §12.1/12.2 fixes (the first slice ran at a wrong box, −76 bar). The
+slice still predates the §12.6 fix: its production box came from `npt.cpt` (the
+last NPT frame), which happened to be close to the mean, so the box is right
+only approximately.
 
-Diffusion coefficients (1 ns slice, water-dominated observable, correct box):
+Diffusion coefficients (1 ns slice, water-dominated observable). These predate
+the q = 0 fix (§12.7): if the fit included the q = 0 bin, the values shift. Run
+`python running/refit_d.py` on the slice's `results.json` files to measure it.
 
 | Quantity | Value (cm²/s) |
 |----------|---------------|
@@ -339,11 +377,18 @@ Diffusion coefficients (1 ns slice, water-dominated observable, correct box):
 
 All consistent at ~2.3–2.4e-5 cm²/s, the expected TIP4P-Ew water self-diffusion
 at 300 K — the scattering route is independently validated. 12 q-points enter the
-q < 1 Å⁻¹ fit; F₀ = 0.756 matches N_sel/N_total; hard gates pass. (The soft
-S_coh negative-lobe check still flags small negatives at 1 ns — non-blocking.)
+q < 1 Å⁻¹ fit. Only 11 bins lie in 0 < q < 1 Å⁻¹ (spacing ≈ 0.086 Å⁻¹), so the
+12th is most likely the q = 0 bin (§12.7). F₀ = 0.756 matches N_sel/N_total;
+hard gates pass. (The soft S_coh negative-lobe check still flags small negatives
+at 1 ns — non-blocking.)
 
-**Not done:** the full 10 ns production run. Launch when ready
-(`python running/pipeline.py`, default 10 ns).
+**10 ns production:** run once (§12.6: first attempt at −205 bar, then re-run at
+the correct box), but its results are not recorded in this document. It
+predates the §12.7–12.9 fixes: its D needs re-fitting with `refit_d.py` (a
+plain resume of that run-dir would re-run from NPT, §12.9), and its MD was run
+without `ld-seed`.
+The 1 ns check of the fixed code (`--prod-ns 1` in a fresh `--run-dir`) is the
+next step.
 
 ---
 
@@ -436,9 +481,11 @@ and `07_analyze_results/results.json` (all-atom analysis preserved in
 | **Independent solute COM MSD** | **0.746e-5** | Einstein MSD/6, 2nd-half fit |
 | COM MSD + Yeh–Hummer | ≈ 0.914e-5 | finite-size corrected |
 
-(Post-fix values on the correct-box trajectory, §12. The COM MSD has noticeable
-statistical scatter at 1 ns / 50 molecules — an earlier realisation gave 0.85e-5;
-both are order 1e-5.)
+(Values on the trajectory after the §12.1/12.2 fixes; see §8 for the §12.6
+caveat. The scattering values predate the q = 0 fix (§12.7) and may shift
+slightly; the COM MSD is unaffected. The COM MSD has noticeable statistical
+scatter at 1 ns / 50 molecules — an earlier realisation gave 0.85e-5; both are
+order 1e-5.)
 
 COM MSD method (independent of Dynasor): unwrap the solute *atoms* by
 accumulating minimum-image displacements, form the mass-weighted centre of mass
@@ -457,10 +504,15 @@ boundary jumps and a ~10× inflated D — unwrap atoms first.)
   occur on ps timescales and add fast decay to F_incoh(q,t). The single-exponential
   fit over 0.1–30 ps mixes these internal motions with COM diffusion, inflating
   the effective D. D_H is worst because hydrogens carry the fastest internal motion.
-- **Why water validated but solute does not:** water is rigid (h-bond constraints);
-  its librations decorrelate below 0.1 ps, so the 0.1–30 ps window captures pure
-  COM diffusion — scattering D_H (2.35e-5) ≈ water-O MSD (2.39e-5). The flexible
-  solute has no such separation of timescales within the fit window.
+- **Why water validated but solute does not:** water is rigid (SETTLE), so its H
+  atoms move only by COM translation, libration and whole-molecule rotation.
+  Librations decorrelate below 0.1 ps, before the fit window starts. Rotational
+  diffusion is slower (ps) and does fall inside the 0.1–30 ps window, but at
+  q < 1 Å⁻¹ it carries little weight: with H about 0.6 Å from the COM, about 90%
+  or more of the signal is unaffected by rotation (≈ j₀²(qb)). Hence scattering
+  D_H (2.332e-5) ≈ water-O MSD (2.360e-5). Glycine's internal motions (NH₃⁺
+  rotation, backbone) are larger in amplitude relative to the length scale
+  probed and span the fit window, so there is no such separation.
 - **Implication for the series:** the default atom-scattering D is a clean *water*
   observable but **not** a clean solute self-diffusion. For solute D, use the COM
   MSD, or fit only the long-time tail of F_incoh (t ≳ 10–20 ps, where internal
@@ -470,7 +522,8 @@ boundary jumps and a ~10× inflated D — unwrap atoms first.)
   solute run it does *not* validate D (it still reports water). The solute COM MSD
   above was computed separately; extending `_msd_cross_check` to solute COM is a
   recommended follow-up (roadmap).
-- **Statistics:** 1 ns / 16 windows / 12 q-points; the COM MSD averages 50
+- **Statistics:** 1 ns / 16 windows / 12 q-points (likely 11 real + the q = 0
+  bin, §12.7); the COM MSD averages 50
   molecules over 500 ps. The 10 ns run will tighten both. The soft S_coh
   negative-lobe check flags small negatives (non-blocking), as at 1 ns all-atom.
 
@@ -479,18 +532,23 @@ boundary jumps and a ~10× inflated D — unwrap atoms first.)
 ## 12. Defects found in the 1 ns slice (audit) and fixes
 
 An audit of the first slice (pressure / energy drift / atom count) found two
-code bugs and one benign effect. All resolved; the slice was re-run and the
-numbers in §8/§11 are post-fix.
+code bugs and one likely-benign effect (§12.1–12.5); the slice was re-run after
+them. §12.6 was found on the 10 ns run. §12.7–12.9 come from the second review
+(`REVIEW.md`); the numbers in §8/§11 predate them.
 
 ### 12.1 "Mean NPT box" was the last-frame box (FIXED)
 `npt_equilibrate` built the mean box with
 `np.array([u.trajectory[i].dimensions[:3] for i in ...])`. MDAnalysis reuses one
 `Timestep` buffer, so `dimensions[:3]` is a **view**; every element aliased to the
 last frame, and the "mean" equalled the last-frame box (5.3071 nm) instead of the
-true 2nd-half mean (≈5.298 nm). Production then ran +0.43% too large in volume at
-**−76 bar** instead of ≈1 bar. **Fix:** `.copy()` each frame's dimensions.
-**Validated:** re-run production box 5.2979 nm, full-run pressure **−0.7 bar**.
-(The same view-aliasing pattern was checked elsewhere; the MSD loop is safe.)
+true 2nd-half mean (≈5.298 nm). Production then ran ≈0.5% too large in volume
+((5.3071/5.298)³ − 1 = 0.52%) at **−76 bar** instead of ≈1 bar. **Fix:** `.copy()`
+each frame's dimensions. **Validated (partly):** re-run production box 5.2979 nm,
+full-run pressure **−0.7 bar**. This re-run still had the §12.6 bug, so its box
+came from `npt.cpt` and only happened to match the mean; the fix itself is
+correct, but this run did not test it in isolation. The fail-fast `_assert_box`
+check now covers it. (The same view-aliasing pattern was checked elsewhere; the
+MSD loop is safe.)
 
 ### 12.2 `--force` re-run silently reused the old production (FIXED)
 The restart branch `if prod.cpt.exists(): mdrun -cpi` fired even for a *complete*
@@ -501,16 +559,23 @@ otherwise clear old `prod.*`/`#prod.*` and run fresh. A `force` flag is passed
 from the orchestrator. **Validated:** the next `--force` re-run truly regenerated
 production (D shifted, pressure corrected).
 
-### 12.3 Conserved-energy drift — benign, not a defect
+### 12.3 Conserved-energy drift — probably benign, cause not established
 Drift = 13.8 kJ/mol/ps total = **6.9e-4 kJ/mol/ps/atom**, perfectly linear from
 t=0. The repo NVE test uses the *same* `comm-mode Linear / nstcomm 100` but drifts
-only ~0.13 kJ/mol/ps. The difference is the thermostat: V-rescale continuously
-injects random COM momentum, which Linear COM removal dissipates every 0.2 ps
-(theoretical max (3/2)kT/0.2 ps ≈ 18.7 kJ/mol/ps; observed 13.8 with τ_T=0.5 ps).
-The thermostat replenishes it → steady conserved-energy drift. Temperature is
-stable (300.31 K) and the drift is unchanged at the correct box, so this is
-**bookkeeping, not integration heating**. `comm-mode = None` would remove it if a
-strictly conserved quantity is desired (COM removal is standard for diffusion).
+only ~0.13 kJ/mol/ps.
+
+An earlier version of this section blamed V-rescale for "injecting random COM
+momentum" that COM removal then dissipates. That mechanism is wrong: V-rescale
+multiplies every velocity in the coupling group by the same factor λ, so total
+momentum is multiplied by λ and zero stays zero. The cause of the difference
+from the NVE test is therefore open.
+
+Why it is still probably harmless: 6.9e-4 kJ/mol/ps per atom is about 7× below
+GROMACS's default `verlet-buffer-tolerance` (0.005 kJ/mol/ps per atom, the
+pair-list error GROMACS itself accepts); temperature is stable (300.31 K); and the
+drift is unchanged at the correct box. To settle it, run a short NVE continuation
+from the production state and/or a short NVT with `comm-mode = None`, and compare
+drifts. Until then, do not claim `comm-mode = None` would remove it.
 
 ### 12.4 Atom count
 Actual **19,972** (500 solute + 4868 waters × 4); "~20,700" was an unmeasured doc
@@ -534,5 +599,52 @@ box (`gen_vel=no` reads the gro velocities). **Validated:** re-equilibration and
 production tpr now at 5.30129 nm; the 10 ns production was re-run at the correct
 box (equilibration reused). Lesson: never pass a checkpoint whose box differs
 from the intended scaled box; verify the production box, not just the gro.
+
+### 12.7 The q = 0 bin could enter the D fit (FIXED — effect on old results not yet measured)
+dynasor's `get_spherical_qpoints` keeps the Γ point (`q_min = 0`, `>=`), and
+`get_spherically_averaged_sample_binned` centres the first bin on min|q| = 0. The
+centre is computed as `0.5 * (edges[0] + edges[1])`, which rounds to a tiny
+positive value (~1e-17) for about 60% of realistic q_max values (checked against
+the 52.98 Å lattice). It then passes the old `q > 0` filter. F_s(q = 0, t) is
+constant, so its fitted Γ is 0, and the bin adds a fake (0, 0) point to a linear
+fit whose intercept is otherwise free. The reported "12 q-points" (only 11 real
+bins lie below 1 Å⁻¹) indicates this happened in the 1 ns slice.
+**Fix:** `_fit_D` and the repo's `fit_diffusion_coefficient` require
+q > `Q_ZERO_TOL` = 1e-6 Å⁻¹ (real q starts at 2π/L ≈ 0.12 Å⁻¹); the q-range gate
+ignores the bin too; `results.json` records `q_min_fit_per_angstrom`.
+**To measure the effect on existing results:** `python running/refit_d.py <run dir>`
+(uses the Γ tables already in `results.json`). Expect 11 instead of 12 points.
+
+### 12.8 Production could continue a checkpoint from other inputs (FIXED)
+Production resumed with `-cpi` whenever `prod.cpt` was incomplete, without
+checking what it had been made from. Two consequences:
+- `--prod-ns 1` then `--prod-ns 10` in the same run-dir: the 1 ns checkpoint
+  counted as "incomplete", mdrun continued the old 1 ns `prod.tpr`, and the
+  frame-count gate failed.
+- An interrupted production followed by a re-run with a new `--seed`, `--nmol`
+  or `--box-nm` (stages 1–4 regenerated) would have silently continued the
+  **old** system's trajectory and passed every gate.
+
+**Fix:** a fresh production writes `prod_inputs.json` before mdrun: production
+params (incl. seed), mean box, and SHA-256 of `npt.gro` and `topol.top`. `-cpi` is
+used only if that file matches the current inputs and the run is incomplete;
+otherwise production starts fresh. Productions started before this fix have no
+`prod_inputs.json`, so an interrupted one of them restarts from scratch (logged),
+which is safe.
+
+### 12.9 Thermostat/barostat noise was not seeded (FIXED)
+`ld-seed` was never set, so GROMACS drew a random seed for the V-rescale and
+C-rescale noise in every run; `cfg.seed` reached only `insert-molecules` and
+`gen_seed`. Consistent with this, the mean NPT box differed between the 1 ns
+slice (≈5.298 nm) and the 10 ns run (5.30129 nm) despite the same seed.
+**Fix:** every MD stage sets `ld-seed = seed + k` (§4), and `seed` is now in
+`STAGE_PARAMS` for `npt_equilibrate` and `production_md` too. That is needed for
+TaskBlaster, whose tasks receive only their `STAGE_PARAMS` keys. Without it, a
+state point with a non-default seed would have run NPT and production with the
+default seed.
+**Side effect:** `manifest.json` files and TaskBlaster task inputs created before
+this change record no seed for those two stages. A plain-Python resume of an old
+run-dir therefore re-runs from stage 4; registered TaskBlaster tasks from stage 4
+on show as conflicts. Use a fresh run-dir / tree for runs with the fixed code.
 
 

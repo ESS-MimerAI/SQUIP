@@ -55,6 +55,10 @@ SOLVATE_CS = {"tip4pew": "tip4p", "tip4p": "tip4p", "tip5p": "tip5p",
               "tip3p": "spc216", "spc": "spc216", "spce": "spc216"}
 
 HBAR_MEV_PS = 0.6582119514
+# |q| (1/Angstrom) below this is Dynasor's q = 0 (Gamma-point) bin: its centre
+# can round to ~+1e-17, and F_s(0,t) is constant (Gamma = 0), so it must never
+# enter the D fit or the q-range check. Real |q| starts at 2*pi/L ~ 0.12 1/A.
+Q_ZERO_TOL = 1e-6
 XI_YEH_HUMMER = 2.837297
 ETA_WATER_PA_S = 0.7e-3  # approx TIP4P-Ew shear viscosity; see DESIGN.md
 
@@ -81,7 +85,7 @@ class RunConfig:
     disk_budget_gb: float = 40.0
     keep_intermediates: bool = False
     selection: str = ""       # optional MDAnalysis selection for scattering groups
-    msd_check: bool = True    # advisory gmx msd cross-check of D
+    msd_check: bool = True    # advisory MDAnalysis MSD cross-check of D (water O)
 
     def validate(self):
         if self.molecule not in SUPPORTED_MOLECULES:
@@ -127,9 +131,12 @@ class RunConfig:
 STAGE_PARAMS = {
     "prepare_system": ("molecule", "forcefield", "water_model", "nmol", "box_nm", "seed"),
     "energy_minimize": (),
+    # seed: gen_seed (NVT) and ld-seed (V-rescale / C-rescale noise, all MD stages).
+    # It must be listed per stage, not only via the upstream cascade: TaskBlaster
+    # tasks receive only these keys, so a missing seed would fall back to the default.
     "nvt_equilibrate": ("temperature", "seed"),
-    "npt_equilibrate": ("temperature",),
-    "production_md": ("temperature", "prod_ns", "frame_fs", "dt_fs"),
+    "npt_equilibrate": ("temperature", "seed"),
+    "production_md": ("temperature", "prod_ns", "frame_fs", "dt_fs", "seed"),
     "compute_sqw": ("window_ps", "window_step", "q_max", "max_q_points",
                     "num_q_bins", "selection"),
     "analyze_results": ("window_ps", "window_step", "q_max", "max_q_points",
@@ -308,7 +315,14 @@ nstlog      = 500
 {_MDP_COMMON}"""
 
 
-def _nvt_mdp(temperature, nsteps, seed, tau_t=0.1, gen_vel=True, compressed=1000):
+# ld-seed offsets from cfg.seed, one per MD stage, so the stages do not replay
+# the same thermostat/barostat noise stream. Without ld-seed GROMACS draws a
+# random seed (ld-seed = -1) and the run is not reproducible from cfg.seed.
+LD_SEED_OFFSET = {"nvt": 0, "npt": 1, "reequil": 2, "prod": 3}
+
+
+def _nvt_mdp(temperature, nsteps, seed, ld_seed, tau_t=0.1, gen_vel=True,
+             compressed=1000):
     gv = f"gen_vel = yes\ngen_temp = {temperature}\ngen_seed = {seed}" if gen_vel \
         else "gen_vel = no"
     return f"""\
@@ -325,12 +339,13 @@ tau_t       = {tau_t}
 ref_t       = {temperature}
 pcoupl      = no
 {gv}
+ld-seed     = {ld_seed}
 constraints = h-bonds
 constraint_algorithm = LINCS
 """
 
 
-def _npt_mdp(temperature):
+def _npt_mdp(temperature, ld_seed):
     # C-rescale barostat: robust right after NVT (Parrinello-Rahman rings).
     return f"""\
 integrator  = md
@@ -350,6 +365,7 @@ tau_p       = 1.0
 ref_p       = 1.0
 compressibility = 4.5e-5
 gen_vel     = no
+ld-seed     = {ld_seed}
 constraints = h-bonds
 constraint_algorithm = LINCS
 """
@@ -375,6 +391,7 @@ tau_t       = 0.5
 ref_t       = {cfg.temperature}
 pcoupl      = no
 gen_vel     = no
+ld-seed     = {cfg.seed + LD_SEED_OFFSET["prod"]}
 constraints          = h-bonds
 constraint_algorithm = LINCS
 lincs_iter           = 2
@@ -479,7 +496,8 @@ def energy_minimize(cfg, workdir, system):
 def nvt_equilibrate(cfg, workdir, em_result):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    _write(workdir / "nvt.mdp", _nvt_mdp(cfg.temperature, 50000, cfg.seed))
+    _write(workdir / "nvt.mdp", _nvt_mdp(cfg.temperature, 50000, cfg.seed,
+                                         ld_seed=cfg.seed + LD_SEED_OFFSET["nvt"]))
     _run_gmx(["grompp", "-f", "nvt.mdp", "-c", em_result["gro"],
               "-p", em_result["top"], "-o", "nvt.tpr", "-maxwarn", "0"], cwd=workdir)
     _mdrun(workdir / "nvt", workdir, cfg.ntomp)
@@ -496,7 +514,8 @@ def npt_equilibrate(cfg, workdir, nvt_result):
 
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    _write(workdir / "npt.mdp", _npt_mdp(cfg.temperature))
+    _write(workdir / "npt.mdp", _npt_mdp(cfg.temperature,
+                                         ld_seed=cfg.seed + LD_SEED_OFFSET["npt"]))
     _run_gmx(["grompp", "-f", "npt.mdp", "-c", nvt_result["gro"],
               "-t", nvt_result["cpt"], "-p", nvt_result["top"],
               "-o", "npt.tpr", "-maxwarn", "0"], cwd=workdir)
@@ -541,6 +560,28 @@ def _scale_gro_to_box(gro_in, gro_out, box_nm):
     return scale
 
 
+PROD_INPUTS_FILE = "prod_inputs.json"
+
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _production_inputs(cfg, npt_result):
+    """Everything a production run is built from; JSON-round-trip stable."""
+    return {
+        "params": {k: getattr(cfg, k) for k in STAGE_PARAMS["production_md"]},
+        "mean_box_nm": [float(v) for v in npt_result["mean_box_nm"]],
+        "npt_gro_sha256": _sha256(npt_result["gro"]),
+        "top_sha256": _sha256(npt_result["top"]),
+    }
+
+
 def production_md(cfg, workdir, npt_result, n_atoms, force=False):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -553,30 +594,47 @@ def production_md(cfg, workdir, npt_result, n_atoms, force=False):
     box = npt_result["mean_box_nm"]
     prod_tpr = workdir / "prod.tpr"
     prod_cpt = workdir / "prod.cpt"
+    prod_xtc = workdir / "prod.xtc"
+    inputs_path = workdir / PROD_INPUTS_FILE
     expected = cfg.nsteps_prod // cfg.nstxout_compressed + 1
+    inputs = _production_inputs(cfg, npt_result)
 
-    # Continue ONLY an interrupted (incomplete) production. A complete checkpoint
-    # means a fresh run is required (forced re-run, or upstream box changed) —
-    # otherwise `mdrun -cpi` would silently reuse the old trajectory.
-    incomplete = False
-    if prod_cpt.exists() and prod_tpr.exists() and (workdir / "prod.xtc").exists():
-        import MDAnalysis as mda
-        n_frames = len(mda.Universe(str(prod_tpr), str(workdir / "prod.xtc")).trajectory)
-        incomplete = n_frames < expected - 1
-    if incomplete and not force:
-        logger.info("Found incomplete prod.cpt — continuing production with -cpi")
+    # Continue with -cpi ONLY an interrupted (incomplete) production that was
+    # started from exactly these inputs (same production params, same NPT end
+    # state and topology). Anything else gets a fresh run:
+    #  - a complete checkpoint: -cpi would silently reuse the old trajectory (§12.2);
+    #  - different/unknown inputs: -cpi would continue a run of another state
+    #    point (e.g. after --prod-ns, --seed or an upstream re-run) (§12.8).
+    resume = False
+    if not force and prod_cpt.exists() and prod_tpr.exists() and prod_xtc.exists():
+        stored = json.loads(inputs_path.read_text()) if inputs_path.exists() else None
+        if stored != inputs:
+            logger.warning("Existing prod.cpt was started from different (or unrecorded) "
+                           "inputs; discarding it and running production fresh")
+        else:
+            import MDAnalysis as mda
+            n_frames = len(mda.Universe(str(prod_tpr), str(prod_xtc)).trajectory)
+            resume = n_frames < expected - 1
+    if resume:
+        logger.info("Found incomplete prod.cpt from the same inputs — continuing with -cpi")
         _mdrun(workdir / "prod", workdir, cfg.ntomp, cpi=prod_cpt)
     else:
-        # Fresh run: clear old production outputs (and GROMACS #backups#).
-        for f in list(workdir.glob("prod.*")) + list(workdir.glob("#prod.*")):
+        # Fresh run: clear old production outputs, GROMACS #backups# and stale
+        # MDAnalysis offset caches.
+        for f in (list(workdir.glob("prod.*")) + list(workdir.glob("#prod.*"))
+                  + list(workdir.glob(".prod.xtc_offsets*"))):
             f.unlink()
+        # Record the inputs before mdrun starts, so an interrupted run can be
+        # recognised (and only then resumed) next time.
+        _write(inputs_path, json.dumps(inputs, indent=2))
         # Scale the final NPT frame affinely to the mean box, brief NVT re-equil.
         scaled = workdir / "scaled.gro"
         scale = _scale_gro_to_box(npt_result["gro"], scaled, box)
         logger.info("Scaled positions to mean box (factors %s)",
                     [f"{s:.5f}" for s in scale])
         _write(workdir / "reequil.mdp",
-               _nvt_mdp(cfg.temperature, 10000, cfg.seed, gen_vel=False))
+               _nvt_mdp(cfg.temperature, 10000, cfg.seed,
+                        ld_seed=cfg.seed + LD_SEED_OFFSET["reequil"], gen_vel=False))
         # No -t here: a checkpoint's box overrides the -c gro box, which would
         # undo the affine scaling to the mean box. scaled.gro carries positions,
         # velocities and the correct (mean) box; gen_vel=no reads those velocities.
@@ -727,11 +785,15 @@ def _fit_gamma(q_norms, time_fs, fqt, fit_range_ps=(0.1, 30.0)):
     return gamma * HBAR_MEV_PS  # meV
 
 
-def _fit_D(q, gamma_meV, q_max_fit=1.0):
-    """Fit Gamma = hbar D q^2; return (D_cm2_s, D_err_cm2_s, n_points)."""
+def _fit_D(q, gamma_meV, q_max_fit=1.0, q_min_fit=Q_ZERO_TOL):
+    """Fit Gamma = hbar D q^2; return (D_cm2_s, D_err_cm2_s, n_points).
+
+    q_min_fit drops the q = 0 bin (see Q_ZERO_TOL); q_min_fit=0.0 reproduces
+    the old filter (used by refit_d.py for comparison).
+    """
     q = np.asarray(q, float)
     g = np.asarray(gamma_meV, float)
-    valid = np.isfinite(q) & np.isfinite(g) & (q > 0) & (q < q_max_fit)
+    valid = np.isfinite(q) & np.isfinite(g) & (q > q_min_fit) & (q < q_max_fit)
     if np.sum(valid) < 3:
         return float("nan"), float("nan"), int(np.sum(valid))
     q2 = q[valid] ** 2
@@ -815,10 +877,13 @@ def analyze_results(cfg, workdir, sqw_result):
         mx = np.nanmax(arr, axis=1)
         mn = np.nanmin(arr, axis=1)
         return bool(np.all(mn > -0.01 * np.maximum(mx, 1e-12)))
+    # Ignore the q = 0 bin: it would make "min q < 0.3" pass trivially.
+    q_real = q[np.isfinite(q) & (q > Q_ZERO_TOL)]
     checks = {
         "f_incoh_t0_matches_norm": bool(np.allclose(
             data["Fqt_incoh"][:, 0], f0_expected, rtol=0.05)),
-        "q_range_covers_qens": bool(np.nanmin(q) < 0.3 and np.nanmax(q) > 2.0),
+        "q_range_covers_qens": bool(q_real.size > 0 and q_real.min() < 0.3
+                                    and q_real.max() > 2.0),
         "sqw_coh_mostly_non_negative": rel_neg(data["Sqw_coh"]),
         "sqw_incoh_mostly_non_negative": rel_neg(data["Sqw_incoh"]),
     }
@@ -854,7 +919,9 @@ def analyze_results(cfg, workdir, sqw_result):
         "n_q_points_total_fit": n_tot, "n_q_points_H_fit": n_h,
         "D_total_yeh_hummer_cm2_s": d_tot + yh if np.isfinite(d_tot) else float("nan"),
         "yeh_hummer_correction_cm2_s": yh,
-        "fit": {"q_max_fit_per_angstrom": 1.0, "fit_range_ps": [0.1, 30.0],
+        "fit": {"q_max_fit_per_angstrom": 1.0,
+                "q_min_fit_per_angstrom": Q_ZERO_TOL,  # excludes the q = 0 bin
+                "fit_range_ps": [0.1, 30.0],
                 "weighting": "unweighted, free intercept",
                 "D_error_method": "polyfit covariance (fit scatter only; "
                                   "not a full statistical block error)"},
