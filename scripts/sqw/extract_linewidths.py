@@ -10,6 +10,9 @@ HBAR_MEV_PS = 0.6582119514          # hbar in meV*ps
 A2_PER_PS_TO_CM2_PER_S = 1e-4       # 1 Angstrom^2/ps = 1e-4 cm^2/s
 A2_PER_PS_TO_M2_PER_S = 1e-8        # 1 Angstrom^2/ps = 1e-8 m^2/s
 CM2_PER_S_TO_M2_PER_S = 1e-4        # 1 cm^2/s = 1e-4 m^2/s
+# |q| below this (1/Angstrom) is the q = 0 (Gamma-point) bin, never a real
+# diffusive point; see fit_diffusion_coefficient.
+Q_ZERO_TOL = 1e-6
 
 
 def single_exponential(t, a, gamma):
@@ -57,7 +60,7 @@ def extract_linewidths(npz_path, fit_range_ps=(0.1, 30.0)):
     return q_norms, gamma_meV, gamma_meV_err
 
 
-def fit_diffusion_coefficient(q_norms, gamma_meV, q_max_fit=1.0):
+def fit_diffusion_coefficient(q_norms, gamma_meV, q_max_fit=1.0, q_min_fit=Q_ZERO_TOL):
     """Fit Gamma_E(q) = hbar * D * q^2 and return D in cm^2/s.
 
     q convention: Dynasor's ``q_norms`` are the angular wavevector
@@ -67,12 +70,21 @@ def fit_diffusion_coefficient(q_norms, gamma_meV, q_max_fit=1.0):
     used directly.  Do NOT divide by 2*pi: an earlier version did, which
     inflated D by (2*pi)^2 ~ 39.5 and shifted the q_max_fit cutoff.
 
+    q = 0 bin: ``get_spherical_qpoints`` keeps the Gamma point (q = 0), and
+    the spherical binning centres the first bin on it.  That centre is
+    computed as a mean of two bin edges, so it can come out as ~+1e-17
+    instead of exactly 0 and slip past a plain ``q > 0`` test.  F_s(q=0, t)
+    is constant, so its fitted Gamma is 0, and the bin would add a fake
+    (0, 0) point to the D fit.  ``q_min_fit`` excludes it.
+
     Parameters
     ----------
     q_norms   : |q| in 1/Angstrom, exactly as returned by Dynasor.
     gamma_meV : HWHM linewidths Gamma_E in meV.
-    q_max_fit : only 0 < q < q_max_fit (1/Angstrom) enter the fit, to stay in
-                the Fickian (Gamma ~ q^2) regime.
+    q_max_fit : only q_min_fit < q < q_max_fit (1/Angstrom) enter the fit,
+                to stay in the Fickian (Gamma ~ q^2) regime.
+    q_min_fit : lower bound that removes the q = 0 bin (default 1e-6; the
+                smallest real |q| is 2*pi/L, ~0.1 1/Angstrom for a 5 nm box).
 
     Returns
     -------
@@ -81,7 +93,8 @@ def fit_diffusion_coefficient(q_norms, gamma_meV, q_max_fit=1.0):
     """
     q = np.asarray(q_norms, dtype=float)
     gamma_meV = np.asarray(gamma_meV, dtype=float)
-    valid = (~np.isnan(q)) & (~np.isnan(gamma_meV)) & (q < q_max_fit) & (q > 0)
+    valid = ((~np.isnan(q)) & (~np.isnan(gamma_meV))
+             & (q < q_max_fit) & (q > q_min_fit))
 
     if np.sum(valid) < 3:
         return np.nan
