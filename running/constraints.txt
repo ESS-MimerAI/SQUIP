@@ -1,0 +1,5 @@
+# dynasor 2.5 requires a newer trajectory interface (has_positions) than
+# scripts/sqw/gromacs_trajectory.py provides; 2.1/2.2 have a numerical-tolerance
+# bug in get_spherical_qpoints. 2.4 is the newest version that passes
+# tests/test_planted_truth_diffusion.py with the repo wrapper unchanged.
+dynasor==2.4
