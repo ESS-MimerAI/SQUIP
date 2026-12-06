@@ -27,7 +27,8 @@ COLUMNS = [
     "molecule", "forcefield", "water_model", "temperature_K", "selection",
     "prod_ns", "box_nm", "n_frames",
     "D_total", "D_total_err", "D_H", "D_H_err", "D_total_yeh_hummer",
-    "D_msd_water_O", "n_q_fit",
+    "D_msd_water_O", "D_solute_com", "D_solute_com_yeh_hummer", "viscosity_mPa_s",
+    "viscosity_source", "water_topology", "n_q_fit",
     "hard_checks_ok", "failed_checks",
     "seed", "git_commit", "git_dirty", "gromacs", "dynasor", "MDAnalysis",
     "modified", "path",
@@ -39,7 +40,7 @@ TABLE = [
     ("temperature_K", "T/K"), ("selection", "selection"), ("prod_ns", "ns"),
     ("D_total", "D_total"), ("D_total_err", "+/-"), ("D_H", "D_H"),
     ("D_total_yeh_hummer", "D_tot+YH"), ("D_msd_water_O", "D_MSD(OW)"),
-    ("hard_checks_ok", "gates"), ("failed_checks", "failed checks"),
+    ("D_solute_com", "D_COM(peptide)"), ("hard_checks_ok", "gates"), ("failed_checks", "failed checks"),
     ("git_commit", "commit"),
 ]
 
@@ -53,11 +54,11 @@ def _row(path):
     msd = data.get("msd_cross_check", {}).get("water_O", {})
     commit = prov.get("git_commit")
     return {
-        "molecule": cfg.get("molecule"),
+        "molecule": cfg.get("sequence") or cfg.get("molecule"),
         "forcefield": cfg.get("forcefield"),
         "water_model": cfg.get("water_model"),
         "temperature_K": cfg.get("temperature"),
-        "selection": cfg.get("selection") or "all",
+        "selection": "MSD" if data.get("analysis") == "msd" else cfg.get("selection") or "all",
         "prod_ns": cfg.get("prod_ns"),
         "box_nm": sqw.get("box_nm"),
         "n_frames": sqw.get("n_frames"),
@@ -67,8 +68,13 @@ def _row(path):
         "D_H_err": data.get("D_H_err_cm2_s"),
         "D_total_yeh_hummer": data.get("D_total_yeh_hummer_cm2_s"),
         "D_msd_water_O": msd.get("D_cm2_s"),
+        "D_solute_com": data.get("D_solute_com_cm2_s"),
+        "D_solute_com_yeh_hummer": data.get("D_solute_com_yeh_hummer_cm2_s"),
+        "viscosity_mPa_s": data.get("viscosity_mPa_s"),
+        "viscosity_source": data.get("viscosity_source"),
+        "water_topology": data.get("water_topology"),
         "n_q_fit": data.get("n_q_points_total_fit"),
-        "hard_checks_ok": all(checks.get(c, False) for c in HARD_CHECKS),
+        "hard_checks_ok": all(checks.get(c, False) for c in HARD_CHECKS) if checks else None,
         "failed_checks": ";".join(k for k, ok in checks.items() if not ok),
         "seed": cfg.get("seed"),
         "git_commit": commit[:10] if commit else None,

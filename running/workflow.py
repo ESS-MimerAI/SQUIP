@@ -32,7 +32,7 @@ from dataclasses import asdict
 
 import taskblaster as tb
 
-from pipeline import STAGE_PARAMS, RunConfig
+from pipeline import PEPTIDE_SELECTION, STAGE_PARAMS, RunConfig
 
 # ---------------------------------------------------------------------------
 # The series. Each entry overrides RunConfig defaults for one state point.
@@ -47,7 +47,7 @@ STATE_POINTS = [
 # analysis name -> RunConfig overrides for stages 6-7 (selection, q-settings).
 ANALYSES = {
     "all": {"selection": ""},
-    "solute": {"selection": "not resname SOL"},
+    "solute": {"selection": PEPTIDE_SELECTION},
 }
 
 # ---------------------------------------------------------------------------
@@ -56,7 +56,7 @@ ANALYSES = {
 # disk budget; project_root is derived from the file location).
 _NOT_INPUTS = ("project_root", "ntomp", "disk_budget_gb", "keep_intermediates")
 # Needed by the analysis stages for file prefixes and plot titles.
-_IDENTITY = ("molecule", "forcefield", "water_model", "temperature")
+_IDENTITY = ("molecule", "sequence", "forcefield", "water_model", "temperature")
 
 
 def _subset(cfg, keys):
@@ -107,7 +107,7 @@ class SQUIPSimulation:
 
     @tb.task
     def npt_equilibrate(self):
-        """200 ps NPT (C-rescale) at the target temperature, 1 bar -> mean box."""
+        """1 ns NPT (C-rescale) at the target temperature, 1 bar -> mean box."""
         return tb.node("npt_equilibrate", nvt_result=self.nvt_equilibrate,
                        params=self.npt_params)
 
@@ -160,6 +160,7 @@ def workflow(runner):
 
         for name, analysis_overrides in ANALYSES.items():
             acfg = RunConfig(**{**overrides, **analysis_overrides})
+            acfg.validate()
             point.with_subdirectory(name).run_workflow(SQUIPAnalysis(
                 prod_result=sim.production_md,
                 sqw_params=_sqw_params(acfg),

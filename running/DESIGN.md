@@ -8,6 +8,8 @@ coefficient `D`.
 **Contract:** inputs = (temperature, water model, force field, peptide);
 outputs = `S(q,ω)` / `F(q,t)` arrays (`.npz`) and `D` (in `results.json`).
 
+The current runner supports CHARMM27 with modified TIP3P, neutralized peptide sequences, and diffusion analysis from saved trajectories or scattering arrays. The implementation and examples are in the [active benchmark guide](../docs/guide/RUNNING.md#active-benchmark-runner). The measurements and extension proposals below describe the original glycine benchmark.
+
 **Revision:** this version incorporates the review in `DESIGN_ANALYSIS_CC.md`.
 The two blocking problems it found (Dynasor cost, stage-8 gates) and the
 correctness/robustness items are fixed; production is now **NVT at the mean NPT
@@ -72,11 +74,11 @@ unpinned — always install with `-c running/constraints.txt`.
 | Integration dt | 2 fs | h-bond LINCS, no HMR; 4 fs risks drift. "Large step" = sparse *output*. |
 | Production | **10 ns NVT** at the mean NPT box | User choice. NVT gives an exactly constant cell for Dynasor, no barostat in the dynamics, and no conditioning copies. |
 | Frame spacing | 100 fs (`nstxout-compressed = 50`) | Nyquist ≈ 20.7 meV. **Aliasing caveat below.** |
-| NPT equilibration | 200 ps, **C-rescale** barostat | C-rescale is robust right after NVT (Parrinello–Rahman rings); mean box taken over the 2nd half. |
+| NPT equilibration | **1 ns**, **C-rescale** barostat + drift gate | C-rescale is robust right after NVT (Parrinello–Rahman rings). 200 ps left the box drifting (productions at −47…+32 bar); 1 ns + a |dL/dt| < 0.01 nm/ns convergence gate gives a reliable mean box (§12.10). Mean box over the 2nd half. |
 | Dynasor window | 60 ps = 600 frames | Characteristic resolution ~2π/W ≈ 0.069 meV; **grid spacing** π/(W·dt) ≈ 0.034 meV (both stated; they are different quantities). |
 | Dynasor window step | **= window_size (non-overlapping)** | ~166 windows. The incoherent kernel is O(windows×lags×atoms×q); overlapping windows multiply its cost. Exposed as `--window-step`. |
 | q-points | q_max 2.5 Å⁻¹, **≤ 500 points**, 30 bins | ~17 points/bin. Cost is linear in q-points; 5000 was the dominant cost. Exposed as `--max-q-points`. |
-| mdrun | `-ntmpi 1 -ntomp 12`, seed 20261203 | User thread choice. The seed drives `insert-molecules`, `gen_seed` and, per MD stage, `ld-seed` (thermostat/barostat noise; §12.9). Multi-threaded mdrun is still not bitwise reproducible. |
+| mdrun | `-ntmpi 1 -ntomp 12`, seed 20261203; opt-in `--reproducible` → `-reprod` | The seed drives `insert-molecules`, `gen_seed` and per-stage `ld-seed` (§12.9). `ld-seed` alone gives reproducibility *in distribution*; for **bitwise** repeatability add `--reproducible` (`mdrun -reprod`, fixed thread count — **not** `-ntomp 1`, which costs ~10× and adds nothing to the guarantee). See §12.10. |
 | Disk budget | 40 GB | NVT writes one trajectory: ≈ 7.2 GB (no 4× conditioning peak). |
 
 ### Dynasor cost (measured, not estimated)
@@ -155,9 +157,11 @@ also matches the machine-precision **failure** message.
 never fail and was not a real test).
 
 ### Stage 4 — `npt_equilibrate`
-200 ps, **C-rescale** τ_p 1.0, 1 bar, from NVT checkpoint. **Gate (soft):** mean
-density (2nd half) 950–1060 kg/m³. Computes the **mean box over the 2nd half** of
-the NPT trajectory → `mean_box_nm`.
+**1 ns**, **C-rescale** τ_p 1.0, 1 bar, from NVT checkpoint. **Gate (soft):** mean
+density (2nd half) 950–1060 kg/m³. Computes the **mean box over the 2nd half** →
+`mean_box_nm`. **Gate (hard):** box-drift convergence — |dL/dt| over the 2nd half
+< 0.01 nm/ns, else raise (a drifting box means the mean is not the equilibrium
+box; §12.10). Records `box_drift_nm_per_ns`.
 
 ### Stage 5 — `production_md` (NVT, disk-guarded, restartable)
 Disk preflight (raw must fit budget + free + 5 GB margin). Scale the final NPT
@@ -646,5 +650,33 @@ default seed.
 this change record no seed for those two stages. A plain-Python resume of an old
 run-dir therefore re-runs from stage 4; registered TaskBlaster tasks from stage 4
 on show as conflicts. Use a fresh run-dir / tree for runs with the fixed code.
+
+### 12.10 NPT convergence restored; opt-in bitwise reproducibility (2026-12-05)
+
+**NPT length.** Independent edits had reverted NPT to 200 ps (no drift gate).
+Two same-seed 1 ns confirmations then gave mean boxes 5.2966 / 5.2986 nm and
+pressures **+32 / +9.5 bar** (the earlier 10 ns gave −47 bar): 200 ps does not
+converge the box, so the mean box — and the production pressure — varies by
+tens of bar between realizations. **Restored:** NPT = 1 ns plus the hard
+box-drift gate (|dL/dt| < 0.01 nm/ns over the 2nd half), so a drifting box is
+rejected before production and the mean box is reliable (~1 bar).
+
+**Bitwise reproducibility — measured.** `ld-seed` (§12.9) is honored but only
+makes runs reproducible *in distribution*. Direct tests (two NPT from the same
+NVT state, same `ld-seed`):
+- ntomp 4: mean boxes differ ~0.002 nm (chaotic).
+- ntomp 1, **no** `-reprod`: still not bitwise — frame 0 identical, then chaotic
+  divergence (mean boxes differ ~0.003 nm). Source: mdrun's run-to-run tuning
+  (dynamic load balancing, PME tuning, nstlist tuning), not the seed.
+- ntomp 1 **with** `mdrun -reprod`: **bitwise identical** (same xtc MD5).
+
+**Flag added:** `RunConfig.reproducible` / `--reproducible` appends `-reprod` to
+every `mdrun`, keeping the configured `-ntmpi 1 -ntomp N`. **`-ntomp 1` is not
+used**: `-reprod` already disables the run-to-run tuning, and GROMACS's guarantee
+is identical output for the same binary, hardware, rank/thread count and inputs
+— single-threading adds nothing to that guarantee and costs ~10× in speed.
+`reproducible` is in `STAGE_PARAMS` for the MD stages (it changes the trajectory
+bits), so toggling it re-runs MD; it flows through TaskBlaster per-stage params.
+For bitwise-reproducible benchmarks use `--reproducible` with a fixed `--ntomp`.
 
 

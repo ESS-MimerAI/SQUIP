@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Re-fit D from existing results.json files, with and without the q = 0 bin.
+"""Analyze a saved SQUIP run or re-fit a saved scattering result.
+
+    python running/refit_d.py RUN_DIR --msd-only --output NEW_DIRECTORY
+    python running/refit_d.py RESULTS_JSON --fit-end-ps 40 --output NEW_DIRECTORY
+
+Without --output, compare fits with and without the q = 0 bin.
 
 Measures the effect of the q-floor fix (DESIGN.md §12.7) on results produced
 before it, using only the Gamma(q) tables already stored in results.json; no
@@ -19,10 +24,13 @@ import os
 import sys
 from pathlib import Path
 
+from dataclasses import asdict, replace
+
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pipeline import Q_ZERO_TOL, _fit_D  # noqa: E402
+import pipeline
+from pipeline import Q_ZERO_TOL, _fit_D
 
 
 def _arr(values):
@@ -48,12 +56,79 @@ def refit(path):
               f"new {d_new:.4e} +/- {e_new:.1e} ({n_new} q)   change {change:+.2f}%")
 
 
+def analyze_saved(path, output, args):
+    """Analyze saved production or scattering artifacts without running MD stages."""
+    if path.is_dir():
+        config = json.loads((path / "config.json").read_text())
+        stages = json.loads((path / "manifest.json").read_text())["stages"]
+        prod = stages["production_md"]["result"]
+        sqw = stages.get("compute_sqw", {}).get("result")
+        if sqw:
+            config.update(stages["compute_sqw"]["params"])
+    else:
+        saved = json.loads(path.read_text())
+        if saved.get("analysis") == "msd":
+            raise ValueError("Use the original run directory as input for an MSD-only result")
+        config = saved["config"]
+        sqw = {**saved["sqw"], "arrays_npz": saved["arrays_npz"]}
+        prod = sqw
+    cfg = pipeline.RunConfig(**{**config, "project_root": pipeline.PROJECT_ROOT})
+    overrides = pipeline.fit_overrides(args)
+    if args.selection is not None and args.selection != cfg.selection:
+        sqw = None
+        overrides["selection"] = args.selection
+    cfg = replace(cfg, msd_check=args.with_msd or args.msd_only, **overrides)
+    cfg.validate()
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    if args.msd_only:
+        water = pipeline._msd_cross_check(cfg, prod, output)
+        solute = pipeline._solute_com_msd(cfg, prod, output)
+        eta, source = pipeline._viscosity(cfg)
+        # Production stores three box edges, scattering stores the cubic edge.
+        box = float(np.asarray(prod["box_nm"]).flat[0])
+        correction = pipeline._yeh_hummer(cfg.temperature, box, eta) if eta else None
+        summary = {"input": str(path.resolve()), "analysis": "msd",
+                   "config": {**asdict(cfg), "project_root": str(cfg.project_root)},
+                   "water_topology": pipeline.FORCE_FIELDS[cfg.forcefield].water_keys[cfg.water_model],
+                   "sqw": {"box_nm": box, "n_frames": prod["n_frames"]},
+                   "provenance": pipeline._provenance(cfg.project_root),
+                   "msd_cross_check": water, "solute_com_msd": solute,
+                   "viscosity_mPa_s": eta, "viscosity_source": source,
+                   "yeh_hummer_correction_cm2_s": correction,
+                   "D_solute_com_cm2_s": solute["D_cm2_s"],
+                   "D_solute_com_yeh_hummer_cm2_s": (
+                       solute["D_cm2_s"] + correction if correction is not None else None)}
+        result = output / "results.json"
+        result.write_text(json.dumps(summary, indent=2))
+    else:
+        if sqw is None:
+            sqw = pipeline.compute_sqw(cfg, output / "scattering", prod)
+        result = pipeline.analyze_results(cfg, output, sqw)["results_json"]
+    print(result)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("paths", nargs="+", type=Path,
                    help="results.json files or directories to search")
+    p.add_argument("--output", type=Path, help="Analyze one run directory or results.json "
+                   "into a new directory. Reuse its saved scattering arrays when available.")
+    pipeline.add_fit_arguments(p)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--with-msd", action="store_true", help="Also read the trajectory for MSDs")
+    mode.add_argument("--msd-only", action="store_true", help="Calculate molecular and water MSDs only")
+    p.add_argument("--selection", help="Recompute scattering for this MDAnalysis selection")
     a = p.parse_args()
+    if a.output:
+        if len(a.paths) != 1:
+            p.error("--output requires one input run directory or results.json")
+        analyze_saved(a.paths[0], a.output, a)
+        return 0
+    if a.with_msd or a.msd_only or pipeline.fit_overrides(a) or a.selection is not None:
+        p.error("Supply --output for a new analysis")
+
     files = []
     for path in a.paths:
         files += sorted(path.rglob("results.json")) if path.is_dir() else [path]
