@@ -8,7 +8,7 @@ Stages (each runs in its own subdirectory and returns a dict of absolute paths):
     1 prepare_system     pdb2gmx -> insert-molecules -> solvate -> genion check
     2 energy_minimize    steepest descent
     3 nvt_equilibrate    100 ps NVT at T
-    4 npt_equilibrate    200 ps NPT (C-rescale) at T, 1 bar -> mean box
+    4 npt_equilibrate    1 ns NPT (C-rescale) at T, 1 bar -> mean box
     5 production_md      scale to mean box, brief NVT re-equil, NVT production
     6 compute_sqw        Dynasor S(q,w) / F(q,t) on the constant-cell trajectory
     7 analyze_results    validation, Gamma(q), D (H-only + total), error, plots
@@ -48,26 +48,52 @@ BYTES_PER_ATOM_FRAME = 3.6
 DISK_MARGIN_GB = 5.0
 
 SUPPORTED_MOLECULES = {"glycine"}
-SUPPORTED_FORCEFIELDS = {"amber99sb"}
+
+
+@dataclass(frozen=True)
+class ForceField:
+    name: str
+    pdb_suffix: str
+    default_water: str
+    water_keys: dict[str, str]
+    vdw_settings: str
+    amber_termini: bool
+
+
+# Public solvent names map to the actual topology key inside each force field.
+# CHARMM27 tips3p.itp assigns Lennard-Jones interactions to water hydrogens.
+FORCE_FIELDS = {
+    "amber99sb": ForceField("amber99sb-ildn", "amber", "tip4pew",
+        {k: k for k in ("tip4pew", "tip4p", "tip5p", "tip3p", "spc", "spce")},
+        "vdw-modifier = Potential-shift\nDispCorr = EnerPres", True),
+    "charmm27": ForceField("charmm27", "charmm", "tip3p", {"tip3p": "tips3p"},
+        "vdw-modifier = Force-switch\nrvdw-switch = 1.0\nDispCorr = no", False),
+}
+PEPTIDE_SELECTION = "moltype Protein*"
 # pdb2gmx water key -> gmx solvate -cs coordinate file. GROMACS ships only
 # spc216.gro, tip4p.gro, tip5p.gro; all 3-site models use the spc216 geometry.
 SOLVATE_CS = {"tip4pew": "tip4p", "tip4p": "tip4p", "tip5p": "tip5p",
               "tip3p": "spc216", "spc": "spc216", "spce": "spc216"}
 
 HBAR_MEV_PS = 0.6582119514
+# |q| (1/Angstrom) below this is Dynasor's q = 0 (Gamma-point) bin: its centre
+# can round to ~+1e-17, and F_s(0,t) is constant (Gamma = 0), so it must never
+# enter the D fit or the q-range check. Real |q| starts at 2*pi/L ~ 0.12 1/A.
+Q_ZERO_TOL = 1e-6
 XI_YEH_HUMMER = 2.837297
-ETA_WATER_PA_S = 0.7e-3  # approx TIP4P-Ew shear viscosity; see DESIGN.md
 
 
 @dataclass
 class RunConfig:
     project_root: Path = PROJECT_ROOT
     molecule: str = "glycine"
+    sequence: str = ""        # peptide sequence (>=2 standard AAs) -> built via rdkit
     forcefield: str = "amber99sb"
-    water_model: str = "tip4pew"
+    water_model: str | None = None
     temperature: float = 300.0
     nmol: int = 50
     box_nm: float = 5.4
+    concentration_M: float = 0.0  # if >0, size the box from nmol/concentration
     prod_ns: float = 10.0
     frame_fs: float = 100.0
     dt_fs: float = 2.0
@@ -81,35 +107,73 @@ class RunConfig:
     disk_budget_gb: float = 40.0
     keep_intermediates: bool = False
     selection: str = ""       # optional MDAnalysis selection for scattering groups
-    msd_check: bool = True    # advisory gmx msd cross-check of D
+    msd_check: bool = True    # advisory MDAnalysis MSD cross-check of D (water O)
+    reproducible: bool = False  # mdrun -reprod (fixed threads) for bitwise repeatability
+
+    fit_start_ps: float = 0.1
+    fit_end_ps: float = 30.0
+    q_max_fit: float = 1.0
+    viscosity_mpa_s: float | None = None
+    viscosity_source: str = ""
+
+    def __post_init__(self):
+        if self.water_model is None and self.forcefield in FORCE_FIELDS:
+            self.water_model = FORCE_FIELDS[self.forcefield].default_water
 
     def validate(self):
-        if self.molecule not in SUPPORTED_MOLECULES:
+        if not (0 <= self.fit_start_ps < self.fit_end_ps and np.isfinite(self.fit_end_ps)):
+            raise ValueError("Require finite 0 <= fit_start_ps < fit_end_ps")
+        if not (Q_ZERO_TOL < self.q_max_fit <= self.q_max):
+            raise ValueError("Require q_max_fit above the zero bin and within q_max")
+        if (self.viscosity_mpa_s is None) != (not self.viscosity_source.strip()):
+            raise ValueError("Supply both viscosity (mPa s) and its source")
+        if self.viscosity_mpa_s is not None and not (0 < self.viscosity_mpa_s < np.inf):
+            raise ValueError("Viscosity must be finite and positive")
+        if self.sequence:
+            if len(self.sequence) < 2:
+                raise NotImplementedError(
+                    "single amino acids need a custom zwitterion residue in the ff; "
+                    "only chains (>=2 standard AAs) are supported via --sequence")
+        elif self.molecule not in SUPPORTED_MOLECULES:
             raise NotImplementedError(
                 f"molecule '{self.molecule}' is not wired up yet; "
-                f"supported: {sorted(SUPPORTED_MOLECULES)} (see DESIGN.md, Extensions)")
-        if self.forcefield not in SUPPORTED_FORCEFIELDS:
+                f"supported: {sorted(SUPPORTED_MOLECULES)} or pass --sequence (see DESIGN.md)")
+        if self.forcefield not in FORCE_FIELDS:
             raise NotImplementedError(
                 f"forcefield '{self.forcefield}' is not wired up yet; "
-                f"supported: {sorted(SUPPORTED_FORCEFIELDS)}")
-        if self.water_model not in SOLVATE_CS:
-            raise ValueError(f"unknown water model '{self.water_model}'")
+                f"supported: {sorted(FORCE_FIELDS)}")
+        if self.water_model not in FORCE_FIELDS[self.forcefield].water_keys:
+            raise ValueError(f"unsupported pair {self.forcefield}/{self.water_model}")
         if self.temperature <= 0:
             raise ValueError("temperature must be positive")
         if abs(self.frame_fs / self.dt_fs - round(self.frame_fs / self.dt_fs)) > 1e-9:
             raise ValueError("frame_fs must be an integer multiple of dt_fs")
-        if self.prod_ns <= 0 or self.nmol < 1 or self.box_nm <= 0:
+        if self.prod_ns <= 0 or self.nmol < 1 or self.box_nm_eff <= 0:
             raise ValueError("prod_ns, nmol, box_nm must be positive")
+        if self.concentration_M < 0:
+            raise ValueError("concentration_M must be >= 0")
+
+    @property
+    def solute_label(self):
+        return self.sequence if self.sequence else self.molecule
+
+    @property
+    def box_nm_eff(self):
+        # Size the box from target concentration when given: V = nmol/(C*N_A).
+        if self.concentration_M > 0:
+            v_nm3 = self.nmol / (self.concentration_M * 6.02214076e23) * 1e21
+            return v_nm3 ** (1.0 / 3.0)
+        return self.box_nm
 
     @property
     def tag(self):
-        return f"{self.molecule}_{self.forcefield}_{self.water_model}_{self.temperature:g}K"
+        return f"{self.solute_label}_{self.forcefield}_{self.water_model}_{self.temperature:g}K"
 
     @property
     def prefix(self):
         sel = self.selection.strip()
-        sel_tag = "" if not sel else ("_solute" if sel == "not resname SOL" else "_sel")
-        return f"{self.molecule}_{self.forcefield}_{self.water_model}_{self.temperature:g}K{sel_tag}"
+        sel_tag = "" if not sel else ("_solute" if sel in ("not resname SOL", PEPTIDE_SELECTION) else "_sel")
+        return f"{self.solute_label}_{self.forcefield}_{self.water_model}_{self.temperature:g}K{sel_tag}"
 
     @property
     def nsteps_prod(self):
@@ -125,15 +189,21 @@ class RunConfig:
 # affect performance or housekeeping, not the science, so changing them on resume
 # does not invalidate cached stages.
 STAGE_PARAMS = {
-    "prepare_system": ("molecule", "forcefield", "water_model", "nmol", "box_nm", "seed"),
-    "energy_minimize": (),
-    "nvt_equilibrate": ("temperature", "seed"),
-    "npt_equilibrate": ("temperature",),
-    "production_md": ("temperature", "prod_ns", "frame_fs", "dt_fs"),
+    "prepare_system": ("molecule", "sequence", "forcefield", "water_model", "nmol",
+                       "box_nm", "concentration_M", "seed"),
+    "energy_minimize": ("forcefield", "reproducible"),
+    # seed: gen_seed (NVT) and ld-seed (V-rescale / C-rescale noise, all MD stages).
+    # It must be listed per stage, not only via the upstream cascade: TaskBlaster
+    # tasks receive only these keys, so a missing seed would fall back to the default.
+    # reproducible (-reprod) changes the trajectory bits, so it is an MD-stage input.
+    "nvt_equilibrate": ("forcefield", "temperature", "seed", "reproducible"),
+    "npt_equilibrate": ("forcefield", "temperature", "seed", "reproducible"),
+    "production_md": ("forcefield", "temperature", "prod_ns", "frame_fs", "dt_fs", "seed", "reproducible"),
     "compute_sqw": ("window_ps", "window_step", "q_max", "max_q_points",
                     "num_q_bins", "selection"),
     "analyze_results": ("window_ps", "window_step", "q_max", "max_q_points",
-                        "num_q_bins", "selection"),
+                        "num_q_bins", "selection", "msd_check", "fit_start_ps", "fit_end_ps",
+                        "q_max_fit", "viscosity_mpa_s", "viscosity_source"),
 }
 
 
@@ -167,10 +237,15 @@ def _run_gmx(args, input_text=None, cwd=None, stream_log=None):
     return out
 
 
-def _mdrun(deffnm, cwd, ntomp, cpi=None):
+def _mdrun(deffnm, cwd, ntomp, cpi=None, reprod=False):
     args = ["mdrun", "-v", "-deffnm", str(deffnm), "-ntmpi", "1", "-ntomp", str(ntomp)]
     if cpi:
         args += ["-cpi", str(cpi)]
+    if reprod:
+        # -reprod disables run-to-run tuning (dynamic load balancing, PME tuning,
+        # nstlist tuning). With a fixed binary/hardware/rank/thread count and
+        # inputs this gives identical output; -ntomp 1 is NOT required.
+        args += ["-reprod"]
     _run_gmx(args, cwd=cwd, stream_log=Path(cwd) / f"{Path(deffnm).name}.mdrun.out")
 
 
@@ -210,8 +285,8 @@ def _fix_topology_includes(top, ff_dir, workdir):
     """Point ff/posre includes at the stage-local copy (absolute paths)."""
     content = Path(top).read_text()
     abs_ff = str(Path(ff_dir).resolve()).replace("\\", "/")
-    content = content.replace("./amber99sb-ildn.ff/", abs_ff + "/")
-    content = content.replace('"amber99sb-ildn.ff/', f'"{abs_ff}/')
+    for prefix in ("./", ""):
+        content = content.replace(f'"{prefix}{Path(ff_dir).name}/', f'"{abs_ff}/')
     posre = str((Path(workdir) / "posre.itp").resolve())
     content = re.sub(r'#include\s+"posre\.itp"', f'#include "{posre}"', content)
     Path(top).write_text(content)
@@ -260,7 +335,7 @@ def _provenance(project_root):
     prov = {"git_commit": _out(["git", "rev-parse", "HEAD"], project_root).strip() or None,
             "git_dirty": bool(_out(["git", "status", "--porcelain", "-uno"],
                                    project_root).strip())}
-    m = re.search(r"GROMACS version:\s+(\S+)", _out([_find_gmx(), "--version"]))
+    m = re.search(r"GROMACS version:\s+(\S+)", _out(["gmx", "--version"]))
     prov["gromacs"] = m.group(1) if m else None
     for mod in ("dynasor", "MDAnalysis", "numpy", "scipy"):
         try:
@@ -280,9 +355,10 @@ def _add_scripts_sqw_to_path(project_root):
 # MDP templates (parameterised by T / length / cadence; mirror inputs/mdp)
 # ---------------------------------------------------------------------------
 
-_MDP_COMMON = """\
+def _nonbonded_mdp(forcefield, nstlist=10):
+    return f"""\
 cutoff-scheme = Verlet
-nstlist     = 10
+nstlist     = {nstlist}
 rlist       = 1.2
 coulombtype = PME
 rcoulomb    = 1.2
@@ -290,12 +366,12 @@ pme_order   = 4
 fourierspacing = 0.12
 vdwtype     = Cut-off
 rvdw        = 1.2
-DispCorr    = EnerPres
+{FORCE_FIELDS[forcefield].vdw_settings}
 pbc         = xyz
 """
 
 
-def _em_mdp():
+def _em_mdp(forcefield="amber99sb"):
     return f"""\
 integrator  = steep
 nsteps      = 50000
@@ -305,10 +381,17 @@ nstxout     = 0
 nstvout     = 0
 nstenergy   = 500
 nstlog      = 500
-{_MDP_COMMON}"""
+{_nonbonded_mdp(forcefield)}"""
 
 
-def _nvt_mdp(temperature, nsteps, seed, tau_t=0.1, gen_vel=True, compressed=1000):
+# ld-seed offsets from cfg.seed, one per MD stage, so the stages do not replay
+# the same thermostat/barostat noise stream. Without ld-seed GROMACS draws a
+# random seed (ld-seed = -1) and the run is not reproducible from cfg.seed.
+LD_SEED_OFFSET = {"nvt": 0, "npt": 1, "reequil": 2, "prod": 3}
+
+
+def _nvt_mdp(temperature, nsteps, seed, ld_seed, tau_t=0.1, gen_vel=True,
+             compressed=1000, forcefield="amber99sb"):
     gv = f"gen_vel = yes\ngen_temp = {temperature}\ngen_seed = {seed}" if gen_vel \
         else "gen_vel = no"
     return f"""\
@@ -318,28 +401,30 @@ nsteps      = {nsteps}
 nstlog      = 500
 nstenergy   = 500
 nstxout-compressed = {compressed}
-{_MDP_COMMON}
+{_nonbonded_mdp(forcefield)}
 tcoupl      = V-rescale
 tc-grps     = System
 tau_t       = {tau_t}
 ref_t       = {temperature}
 pcoupl      = no
 {gv}
+ld-seed     = {ld_seed}
 constraints = h-bonds
 constraint_algorithm = LINCS
 """
 
 
-def _npt_mdp(temperature):
+def _npt_mdp(temperature, ld_seed, forcefield="amber99sb"):
+    # 1 ns NPT: 200 ps left the box drifting (productions at -47..+32 bar).
     # C-rescale barostat: robust right after NVT (Parrinello-Rahman rings).
     return f"""\
 integrator  = md
 dt          = 0.002
-nsteps      = 100000
+nsteps      = 500000
 nstlog      = 500
 nstenergy   = 500
 nstxout-compressed = 1000
-{_MDP_COMMON}
+{_nonbonded_mdp(forcefield)}
 tcoupl      = V-rescale
 tc-grps     = System
 tau_t       = 0.1
@@ -350,6 +435,7 @@ tau_p       = 1.0
 ref_p       = 1.0
 compressibility = 4.5e-5
 gen_vel     = no
+ld-seed     = {ld_seed}
 constraints = h-bonds
 constraint_algorithm = LINCS
 """
@@ -367,14 +453,14 @@ nstxout     = 0
 nstvout     = 0
 nstxout-compressed = {cfg.nstxout_compressed}
 compressed-x-grps = System
-{_MDP_COMMON.replace('nstlist     = 10', 'nstlist     = 20')}
-vdw-modifier = Potential-shift
+{_nonbonded_mdp(cfg.forcefield, nstlist=20)}
 tcoupl      = V-rescale
 tc-grps     = System
 tau_t       = 0.5
 ref_t       = {cfg.temperature}
 pcoupl      = no
 gen_vel     = no
+ld-seed     = {cfg.seed + LD_SEED_OFFSET["prod"]}
 constraints          = h-bonds
 constraint_algorithm = LINCS
 lincs_iter           = 2
@@ -388,36 +474,99 @@ nstcomm     = 100
 # Stage 1: system preparation
 # ---------------------------------------------------------------------------
 
+def _build_peptide_pdb(sequence, out_pdb, amber_termini, seed):
+    """Build a peptide PDB with heavy atoms and a terminal OXT.
+    AMBER uses explicit N*/C* residue names. CHARMM applies terminal patches
+    to standard residue names in pdb2gmx.
+    The PDB is written manually because rdkit truncates residue names to 3 chars
+    and GROMACS needs the 4-char NGLY/CGLY etc. pdb2gmx -ignh rebuilds H/charges.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    mol = Chem.MolFromSequence(sequence)
+    if mol is None:
+        raise ValueError(f"rdkit could not parse sequence '{sequence}'")
+    mol = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = seed
+    if AllChem.EmbedMolecule(mol, params) != 0:
+        raise RuntimeError(f"3D embedding failed for sequence '{sequence}'")
+    AllChem.UFFOptimizeMolecule(mol)
+    conf = mol.GetConformer()
+    resids = sorted({a.GetPDBResidueInfo().GetResidueNumber()
+                     for a in mol.GetAtoms() if a.GetPDBResidueInfo()})
+    if len(resids) < 2:
+        raise NotImplementedError("single amino acids need a custom zwitterion residue")
+    lines = []
+    i = 1
+    for a in mol.GetAtoms():
+        ri = a.GetPDBResidueInfo()
+        if not ri or a.GetSymbol() == "H":
+            continue  # heavy atoms only; -ignh rebuilds hydrogens
+        rn = ri.GetResidueNumber()
+        res = ri.GetResidueName().strip()
+        if amber_termini and rn == resids[0]:
+            res = "N" + res
+        elif amber_termini and rn == resids[-1]:
+            res = "C" + res
+        p = conf.GetAtomPosition(a.GetIdx())
+        name = ri.GetName().strip()
+        nm = f" {name:<3s}" if len(name) < 4 else f"{name:<4s}"
+        lines.append(f"ATOM  {i:5d} {nm}{res:>4s} A{rn:4d}    "
+                     f"{p.x:8.3f}{p.y:8.3f}{p.z:8.3f}  1.00  0.00          {a.GetSymbol():>2s}")
+        i += 1
+    Path(out_pdb).write_text("\n".join(lines) + "\nTER\nEND\n")
+    return len(resids)
+
+
 def prepare_system(cfg, workdir):
     cfg.validate()
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     root = Path(cfg.project_root)
-    ff_src = root / "amber99sb-ildn.ff"
-    ff_dst = workdir / "amber99sb-ildn.ff"
+    profile = FORCE_FIELDS[cfg.forcefield]
+    ff_dir = profile.name + ".ff"
+    ff_src = root / ff_dir
+    if not ff_src.is_dir() and cfg.forcefield == "charmm27":
+        if os.environ.get("GMXLIB"):
+            ff_src = Path(os.environ["GMXLIB"]) / ff_dir
+        else:
+            version = _run_gmx(["--version"])
+            prefix = re.search(r"^Data prefix:\s+(.+)$", version, re.MULTILINE)
+            if not prefix:
+                raise RuntimeError("Cannot locate GROMACS data directory. Set GMXLIB.")
+            ff_src = Path(prefix[1].strip()) / "share/gromacs/top" / ff_dir
+    ff_dst = workdir / ff_dir
     if ff_dst.exists():
         shutil.rmtree(ff_dst)
     shutil.copytree(ff_src, ff_dst)
     shutil.copy(root / "residuetypes.dat", workdir / "residuetypes.dat")
 
-    input_pdb = root / "inputs" / "structures" / f"{cfg.molecule}_zw_amber.pdb"
-    if not input_pdb.is_file():
-        raise FileNotFoundError(input_pdb)
+    if cfg.sequence:
+        input_pdb = workdir / "peptide_input.pdb"
+        nres = _build_peptide_pdb(cfg.sequence, input_pdb, profile.amber_termini, cfg.seed)
+        logger.info("Built peptide '%s' (%d residues) via rdkit", cfg.sequence, nres)
+    else:
+        input_pdb = root / "inputs" / "structures" / f"{cfg.molecule}_zw_{profile.pdb_suffix}.pdb"
+        if not input_pdb.is_file():
+            raise FileNotFoundError(input_pdb)
 
     wm_lines = (ff_dst / "watermodels.dat").read_text().splitlines()
     water_idx = next((i for i, l in enumerate(wm_lines, 1)
-                      if l.split() and l.split()[0] == cfg.water_model), None)
+                      if l.split() and l.split()[0] == profile.water_keys[cfg.water_model]), None)
     if water_idx is None:
         raise RuntimeError(f"{cfg.water_model} not in watermodels.dat")
 
     _run_gmx(["pdb2gmx", "-f", str(input_pdb),
               "-o", "peptide.gro", "-p", "topol.top",
-              "-ff", "amber99sb-ildn", "-water", "select", "-ignh"],
+              "-ff", profile.name, "-water", "select", "-ignh"],
              input_text=f"{water_idx}\n", cwd=workdir)
 
+    box = cfg.box_nm_eff
+    logger.info("Box %.3f nm (nmol=%d, concentration=%g M)", box, cfg.nmol, cfg.concentration_M)
     out = _run_gmx(["insert-molecules", "-ci", "peptide.gro",
                     "-nmol", str(cfg.nmol), "-seed", str(cfg.seed),
-                    "-box", str(cfg.box_nm), str(cfg.box_nm), str(cfg.box_nm),
+                    "-box", str(box), str(box), str(box),
                     "-o", "box.gro"], cwd=workdir)
     m = re.search(r"Added\s+(\d+)\s+molecules", out)
     if not m:
@@ -425,7 +574,7 @@ def prepare_system(cfg, workdir):
     inserted = int(m.group(1))
     if inserted < cfg.nmol:
         raise RuntimeError(
-            f"Only {inserted}/{cfg.nmol} molecules fit in the {cfg.box_nm} nm box; "
+            f"Only {inserted}/{cfg.nmol} molecules fit in the {box:.3f} nm box; "
             "concentration is part of the state point — enlarge --box-nm or reduce --nmol")
     _set_solute_count(workdir / "topol.top", inserted)
 
@@ -435,17 +584,17 @@ def prepare_system(cfg, workdir):
     # from later edits to the repo force field.
     _fix_topology_includes(workdir / "topol.top", ff_dst, workdir)
 
-    _write(workdir / "ions.mdp", "integrator = steep\nnsteps = 0\n" + _MDP_COMMON)
+    _write(workdir / "ions.mdp", "integrator = steep\nnsteps = 0\n" + _nonbonded_mdp(cfg.forcefield))
     out = _run_gmx(["grompp", "-f", "ions.mdp", "-c", "solvated.gro",
                     "-p", "topol.top", "-o", "ions.tpr", "-maxwarn", "1"],
                    cwd=workdir)
     if "non-zero total charge" in out:
         logger.info("System carries net charge; genion will neutralise")
-    _run_gmx(["select", "-s", "ions.tpr", "-select", "resname SOL",
+    _run_gmx(["select", "-s", "ions.tpr", "-select", '"SOL" resname SOL',
               "-on", "sol.ndx"], cwd=workdir)
     _run_gmx(["genion", "-s", "ions.tpr", "-n", "sol.ndx",
               "-o", "neutral.gro", "-p", "topol.top",
-              "-pname", "NA", "-nname", "CL", "-neutral"],
+              "-pname", "NA", "-nname", "CL", "-neutral", "-seed", str(cfg.seed)],
              input_text="0\n", cwd=workdir)
 
     n_atoms = _n_atoms_gro(workdir / "neutral.gro")
@@ -463,10 +612,10 @@ def prepare_system(cfg, workdir):
 def energy_minimize(cfg, workdir, system):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    _write(workdir / "em.mdp", _em_mdp())
+    _write(workdir / "em.mdp", _em_mdp(cfg.forcefield))
     _run_gmx(["grompp", "-f", "em.mdp", "-c", system["gro"],
               "-p", system["top"], "-o", "em.tpr", "-maxwarn", "0"], cwd=workdir)
-    _mdrun(workdir / "em", workdir, cfg.ntomp)
+    _mdrun(workdir / "em", workdir, cfg.ntomp, reprod=cfg.reproducible)
     log = (workdir / "em.log").read_text()
     # "converged to machine precision ... but did not reach Fmax" also contains
     # "Steepest Descents converged"; match the success message specifically.
@@ -479,10 +628,11 @@ def energy_minimize(cfg, workdir, system):
 def nvt_equilibrate(cfg, workdir, em_result):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    _write(workdir / "nvt.mdp", _nvt_mdp(cfg.temperature, 50000, cfg.seed))
+    _write(workdir / "nvt.mdp", _nvt_mdp(cfg.temperature, 50000, cfg.seed,
+                                         ld_seed=cfg.seed + LD_SEED_OFFSET["nvt"], forcefield=cfg.forcefield))
     _run_gmx(["grompp", "-f", "nvt.mdp", "-c", em_result["gro"],
               "-p", em_result["top"], "-o", "nvt.tpr", "-maxwarn", "0"], cwd=workdir)
-    _mdrun(workdir / "nvt", workdir, cfg.ntomp)
+    _mdrun(workdir / "nvt", workdir, cfg.ntomp, reprod=cfg.reproducible)
     t_avg = _energy_average(workdir / "nvt.edr", "Temperature", begin_ps=50)
     logger.info("NVT mean T (last 50 ps): %.2f K (target %.1f K)", t_avg, cfg.temperature)
     if abs(t_avg - cfg.temperature) > 2.0:
@@ -496,27 +646,38 @@ def npt_equilibrate(cfg, workdir, nvt_result):
 
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    _write(workdir / "npt.mdp", _npt_mdp(cfg.temperature))
+    _write(workdir / "npt.mdp", _npt_mdp(cfg.temperature,
+                                         ld_seed=cfg.seed + LD_SEED_OFFSET["npt"], forcefield=cfg.forcefield))
     _run_gmx(["grompp", "-f", "npt.mdp", "-c", nvt_result["gro"],
               "-t", nvt_result["cpt"], "-p", nvt_result["top"],
               "-o", "npt.tpr", "-maxwarn", "0"], cwd=workdir)
-    _mdrun(workdir / "npt", workdir, cfg.ntomp)
-    rho = _energy_average(workdir / "npt.edr", "Density", begin_ps=100)
-    pres = _energy_average(workdir / "npt.edr", "Pressure", begin_ps=100)
-    logger.info("NPT mean density (last 100 ps): %.1f kg/m^3, mean P: %.1f bar", rho, pres)
+    _mdrun(workdir / "npt", workdir, cfg.ntomp, reprod=cfg.reproducible)
+    rho = _energy_average(workdir / "npt.edr", "Density", begin_ps=500)
+    pres = _energy_average(workdir / "npt.edr", "Pressure", begin_ps=500)
+    logger.info("NPT mean density (last 500 ps): %.1f kg/m^3, mean P: %.1f bar", rho, pres)
     if not 950.0 < rho < 1060.0:
         logger.warning("Density %.1f kg/m^3 outside 950-1060; inspect npt.edr", rho)
 
-    # Mean box over the second half of the NPT trajectory (Angstrom -> nm).
+    # Mean box over the second half of the 1 ns NPT trajectory (Angstrom -> nm).
     # Copy each frame's dimensions: MDAnalysis reuses one Timestep buffer, so
     # dimensions[:3] is a view that would alias to the last frame otherwise.
     u = mda.Universe(str(workdir / "npt.tpr"), str(workdir / "npt.xtc"))
     n = len(u.trajectory)
+    times = np.array([u.trajectory[i].time for i in range(n // 2, n)])
     dims = np.array([u.trajectory[i].dimensions[:3].copy() for i in range(n // 2, n)])
     mean_box_nm = (dims.mean(axis=0) / 10.0).tolist()
-    logger.info("Mean NPT box (2nd half): %s nm", [f"{v:.4f}" for v in mean_box_nm])
+    # Convergence gate: a still-drifting box means the mean is not the equilibrium
+    # box (200 ps NPT gave productions from -47 to +32 bar). Require |dL/dt| < 0.01 nm/ns.
+    drift = np.polyfit(times, dims[:, 0] / 10.0, 1)[0] * 1000.0  # nm/ns
+    logger.info("Mean NPT box (2nd half): %s nm ; Lx drift %.4f nm/ns",
+                [f"{v:.5f}" for v in mean_box_nm], drift)
+    if abs(drift) > 0.01:
+        raise RuntimeError(
+            f"NPT box not converged (Lx drift {drift:.4f} nm/ns > 0.01); "
+            "extend NPT equilibration before taking the mean box")
     return {"gro": str(workdir / "npt.gro"), "cpt": str(workdir / "npt.cpt"),
-            "top": nvt_result["top"], "density": rho, "mean_box_nm": mean_box_nm}
+            "top": nvt_result["top"], "density": rho, "mean_box_nm": mean_box_nm,
+            "box_drift_nm_per_ns": float(drift)}
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +702,28 @@ def _scale_gro_to_box(gro_in, gro_out, box_nm):
     return scale
 
 
+PROD_INPUTS_FILE = "prod_inputs.json"
+
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _production_inputs(cfg, npt_result):
+    """Everything a production run is built from; JSON-round-trip stable."""
+    return {
+        "params": {k: getattr(cfg, k) for k in STAGE_PARAMS["production_md"]},
+        "mean_box_nm": [float(v) for v in npt_result["mean_box_nm"]],
+        "npt_gro_sha256": _sha256(npt_result["gro"]),
+        "top_sha256": _sha256(npt_result["top"]),
+    }
+
+
 def production_md(cfg, workdir, npt_result, n_atoms, force=False):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -553,37 +736,54 @@ def production_md(cfg, workdir, npt_result, n_atoms, force=False):
     box = npt_result["mean_box_nm"]
     prod_tpr = workdir / "prod.tpr"
     prod_cpt = workdir / "prod.cpt"
+    prod_xtc = workdir / "prod.xtc"
+    inputs_path = workdir / PROD_INPUTS_FILE
     expected = cfg.nsteps_prod // cfg.nstxout_compressed + 1
+    inputs = _production_inputs(cfg, npt_result)
 
-    # Continue ONLY an interrupted (incomplete) production. A complete checkpoint
-    # means a fresh run is required (forced re-run, or upstream box changed) —
-    # otherwise `mdrun -cpi` would silently reuse the old trajectory.
-    incomplete = False
-    if prod_cpt.exists() and prod_tpr.exists() and (workdir / "prod.xtc").exists():
-        import MDAnalysis as mda
-        n_frames = len(mda.Universe(str(prod_tpr), str(workdir / "prod.xtc")).trajectory)
-        incomplete = n_frames < expected - 1
-    if incomplete and not force:
-        logger.info("Found incomplete prod.cpt — continuing production with -cpi")
-        _mdrun(workdir / "prod", workdir, cfg.ntomp, cpi=prod_cpt)
+    # Continue with -cpi ONLY an interrupted (incomplete) production that was
+    # started from exactly these inputs (same production params, same NPT end
+    # state and topology). Anything else gets a fresh run:
+    #  - a complete checkpoint: -cpi would silently reuse the old trajectory (§12.2);
+    #  - different/unknown inputs: -cpi would continue a run of another state
+    #    point (e.g. after --prod-ns, --seed or an upstream re-run) (§12.8).
+    resume = False
+    if not force and prod_cpt.exists() and prod_tpr.exists() and prod_xtc.exists():
+        stored = json.loads(inputs_path.read_text()) if inputs_path.exists() else None
+        if stored != inputs:
+            logger.warning("Existing prod.cpt was started from different (or unrecorded) "
+                           "inputs; discarding it and running production fresh")
+        else:
+            import MDAnalysis as mda
+            n_frames = len(mda.Universe(str(prod_tpr), str(prod_xtc)).trajectory)
+            resume = n_frames < expected - 1
+    if resume:
+        logger.info("Found incomplete prod.cpt from the same inputs — continuing with -cpi")
+        _mdrun(workdir / "prod", workdir, cfg.ntomp, cpi=prod_cpt, reprod=cfg.reproducible)
     else:
-        # Fresh run: clear old production outputs (and GROMACS #backups#).
-        for f in list(workdir.glob("prod.*")) + list(workdir.glob("#prod.*")):
+        # Fresh run: clear old production outputs, GROMACS #backups# and stale
+        # MDAnalysis offset caches.
+        for f in (list(workdir.glob("prod.*")) + list(workdir.glob("#prod.*"))
+                  + list(workdir.glob(".prod.xtc_offsets*"))):
             f.unlink()
+        # Record the inputs before mdrun starts, so an interrupted run can be
+        # recognised (and only then resumed) next time.
+        _write(inputs_path, json.dumps(inputs, indent=2))
         # Scale the final NPT frame affinely to the mean box, brief NVT re-equil.
         scaled = workdir / "scaled.gro"
         scale = _scale_gro_to_box(npt_result["gro"], scaled, box)
         logger.info("Scaled positions to mean box (factors %s)",
                     [f"{s:.5f}" for s in scale])
         _write(workdir / "reequil.mdp",
-               _nvt_mdp(cfg.temperature, 10000, cfg.seed, gen_vel=False))
+               _nvt_mdp(cfg.temperature, 10000, cfg.seed,
+                        ld_seed=cfg.seed + LD_SEED_OFFSET["reequil"], gen_vel=False, forcefield=cfg.forcefield))
         # No -t here: a checkpoint's box overrides the -c gro box, which would
         # undo the affine scaling to the mean box. scaled.gro carries positions,
         # velocities and the correct (mean) box; gen_vel=no reads those velocities.
         _run_gmx(["grompp", "-f", "reequil.mdp", "-c", str(scaled),
                   "-p", npt_result["top"],
                   "-o", "reequil.tpr", "-maxwarn", "0"], cwd=workdir)
-        _mdrun(workdir / "reequil", workdir, cfg.ntomp)
+        _mdrun(workdir / "reequil", workdir, cfg.ntomp, reprod=cfg.reproducible)
 
         _write(workdir / "prod.mdp", _prod_mdp(cfg))
         _run_gmx(["grompp", "-f", "prod.mdp", "-c", str(workdir / "reequil.gro"),
@@ -591,7 +791,7 @@ def production_md(cfg, workdir, npt_result, n_atoms, force=False):
                   "-o", "prod.tpr", "-maxwarn", "0"], cwd=workdir)
         # Fail fast: catch a wrong box before spending hours on mdrun.
         _assert_box(prod_tpr, box)
-        _mdrun(workdir / "prod", workdir, cfg.ntomp)
+        _mdrun(workdir / "prod", workdir, cfg.ntomp, reprod=cfg.reproducible)
 
     gate = _production_gate(cfg, workdir, n_atoms, box)
     xtc = workdir / "prod.xtc"
@@ -727,11 +927,15 @@ def _fit_gamma(q_norms, time_fs, fqt, fit_range_ps=(0.1, 30.0)):
     return gamma * HBAR_MEV_PS  # meV
 
 
-def _fit_D(q, gamma_meV, q_max_fit=1.0):
-    """Fit Gamma = hbar D q^2; return (D_cm2_s, D_err_cm2_s, n_points)."""
+def _fit_D(q, gamma_meV, q_max_fit=1.0, q_min_fit=Q_ZERO_TOL):
+    """Fit Gamma = hbar D q^2; return (D_cm2_s, D_err_cm2_s, n_points).
+
+    q_min_fit drops the q = 0 bin (see Q_ZERO_TOL); q_min_fit=0.0 reproduces
+    the old filter (used by refit_d.py for comparison).
+    """
     q = np.asarray(q, float)
     g = np.asarray(gamma_meV, float)
-    valid = np.isfinite(q) & np.isfinite(g) & (q > 0) & (q < q_max_fit)
+    valid = np.isfinite(q) & np.isfinite(g) & (q > q_min_fit) & (q < q_max_fit)
     if np.sum(valid) < 3:
         return float("nan"), float("nan"), int(np.sum(valid))
     q2 = q[valid] ** 2
@@ -741,10 +945,20 @@ def _fit_D(q, gamma_meV, q_max_fit=1.0):
     return float(d), float(d_err), int(np.sum(valid))
 
 
-def _yeh_hummer(D_cm2_s, temperature, box_nm):
+def _viscosity(cfg):
+    if cfg.viscosity_mpa_s is not None:
+        return cfg.viscosity_mpa_s, cfg.viscosity_source
+    if (cfg.solute_label == "glycine" and cfg.forcefield == "amber99sb"
+            and cfg.water_model == "tip4pew" and cfg.temperature == 300.0
+            and cfg.nmol == 50 and np.isclose(cfg.box_nm_eff, 5.4)):
+        return 0.7, "Approximate pure TIP4P-Ew viscosity at 300 K used in running/DESIGN.md"
+    return None, None
+
+
+def _yeh_hummer(temperature, box_nm, viscosity_mpa_s):
     kT = 1.380649e-23 * temperature
     L = box_nm * 1e-9
-    corr_m2_s = kT * XI_YEH_HUMMER / (6 * np.pi * ETA_WATER_PA_S * L)
+    corr_m2_s = kT * XI_YEH_HUMMER / (6 * np.pi * (viscosity_mpa_s * 1e-3) * L)
     return corr_m2_s * 1e4  # cm^2/s
 
 
@@ -793,6 +1007,42 @@ def _msd_cross_check(cfg, prod_result, workdir):
         return {"error": str(exc)}
 
 
+def _solute_com_msd(cfg, prod_result, workdir):
+    """Mass-weighted displacements of complete peptide molecules in a fixed cell."""
+    import MDAnalysis as mda
+    u = mda.Universe(prod_result["tpr"], prod_result["xtc"])
+    sol = u.select_atoms(PEPTIDE_SELECTION)
+    molecule_ids, group = np.unique(sol.molnums, return_inverse=True)
+    if len(molecule_ids) != cfg.nmol:
+        raise ValueError(f"Expected {cfg.nmol} peptide molecules, found {len(molecule_ids)} "
+                         f"with selection {PEPTIDE_SELECTION!r}")
+    mass = sol.masses
+    total_mass = np.bincount(group, weights=mass)
+    prev = sol.positions.copy()
+    displacement = np.zeros_like(prev, dtype=float)
+    msd = np.empty(len(u.trajectory))
+    for i, ts in enumerate(u.trajectory):
+        cur = sol.positions
+        delta = cur - prev
+        box = ts.dimensions[:3]
+        displacement += delta - box * np.rint(delta / box)
+        prev = cur.copy()
+        # Working with displacements cancels initial image offsets even for a
+        # molecule split across the periodic boundary in the reference frame.
+        com_delta = np.column_stack([
+            np.bincount(group, weights=mass * axis) / total_mass
+            for axis in displacement.T
+        ])
+        msd[i] = np.mean(np.sum(com_delta**2, axis=1))
+    time_ps = np.arange(len(msd)) * u.trajectory.dt
+    mask = time_ps >= 0.5 * time_ps[-1]
+    slope = np.polyfit(time_ps[mask], msd[mask], 1)[0]
+    np.savetxt(workdir / "msd_solute_com.xvg", np.column_stack([time_ps, msd]),
+               header="time_ps  MSD_Angstrom2 (peptide molecular COM, unwrapped)")
+    return {"D_cm2_s": float(slope / 6.0 * 1e-4), "n_molecules": len(molecule_ids),
+            "selection": PEPTIDE_SELECTION, "method": "Molecular COM Einstein MSD/6, 2nd-half fit"}
+
+
 def analyze_results(cfg, workdir, sqw_result):
     _add_scripts_sqw_to_path(cfg.project_root)
     from validate_sqw import validate_sqw
@@ -815,33 +1065,44 @@ def analyze_results(cfg, workdir, sqw_result):
         mx = np.nanmax(arr, axis=1)
         mn = np.nanmin(arr, axis=1)
         return bool(np.all(mn > -0.01 * np.maximum(mx, 1e-12)))
+    # Ignore the q = 0 bin: it would make "min q < 0.3" pass trivially.
+    q_real = q[np.isfinite(q) & (q > Q_ZERO_TOL)]
     checks = {
         "f_incoh_t0_matches_norm": bool(np.allclose(
             data["Fqt_incoh"][:, 0], f0_expected, rtol=0.05)),
-        "q_range_covers_qens": bool(np.nanmin(q) < 0.3 and np.nanmax(q) > 2.0),
+        "q_range_covers_qens": bool(q_real.size > 0 and q_real.min() < 0.3
+                                    and q_real.max() > 2.0),
         "sqw_coh_mostly_non_negative": rel_neg(data["Sqw_coh"]),
         "sqw_incoh_mostly_non_negative": rel_neg(data["Sqw_incoh"]),
     }
     for name, ok in checks.items():
         logger.info("Check %s: %s", name, "PASS" if ok else "FAIL")
 
-    gamma_tot = _fit_gamma(q, time_fs, data["Fqt_incoh"])
-    d_tot, d_tot_err, n_tot = _fit_D(q, gamma_tot)
+    fit_range = (cfg.fit_start_ps, cfg.fit_end_ps)
+    time_ps = time_fs / 1000.0
+    if (cfg.fit_end_ps > time_ps[-1] + 1e-5 or
+            np.count_nonzero((time_ps >= cfg.fit_start_ps) & (time_ps <= cfg.fit_end_ps)) < 3):
+        raise ValueError(f"Fit interval {fit_range} ps is outside the available lags "
+                         "or contains fewer than three samples")
+    gamma_tot = _fit_gamma(q, time_fs, data["Fqt_incoh"], fit_range)
+    d_tot, d_tot_err, n_tot = _fit_D(q, gamma_tot, cfg.q_max_fit)
     d_h = d_h_err = float("nan")
     n_h = 0
     gamma_h = None
     if "Fqt_incoh_H" in data:
-        gamma_h = _fit_gamma(q, time_fs, data["Fqt_incoh_H"])
-        d_h, d_h_err, n_h = _fit_D(q, gamma_h)
+        gamma_h = _fit_gamma(q, time_fs, data["Fqt_incoh_H"], fit_range)
+        d_h, d_h_err, n_h = _fit_D(q, gamma_h, cfg.q_max_fit)
 
     box_nm = sqw_result.get("box_nm", cfg.box_nm)
-    yh = _yeh_hummer(d_tot, cfg.temperature, box_nm) if np.isfinite(d_tot) else float("nan")
+    viscosity, source = _viscosity(cfg)
+    yh = _yeh_hummer(cfg.temperature, box_nm, viscosity) if viscosity is not None else None
 
-    title = f"{cfg.molecule} / {cfg.forcefield} / {cfg.water_model} / {cfg.temperature:g} K"
+    title = f"{cfg.solute_label} / {cfg.forcefield} / {cfg.water_model} / {cfg.temperature:g} K"
     plot_sqw_heatmap(arrays, title, str(workdir / "sqw_heatmap.png"))
     plot_fqt_decay(arrays, title, str(workdir / "fqt_decay.png"))
 
     msd = _msd_cross_check(cfg, sqw_result, workdir) if cfg.msd_check else {}
+    solute_msd = _solute_com_msd(cfg, sqw_result, workdir) if cfg.msd_check else {}
 
     def arr(a):
         return None if a is None else [None if not np.isfinite(v) else float(v) for v in a]
@@ -852,13 +1113,22 @@ def analyze_results(cfg, workdir, sqw_result):
         "D_total_m2_s": d_tot * CM2_PER_S_TO_M2_PER_S,
         "D_H_cm2_s": d_h, "D_H_err_cm2_s": d_h_err,
         "n_q_points_total_fit": n_tot, "n_q_points_H_fit": n_h,
-        "D_total_yeh_hummer_cm2_s": d_tot + yh if np.isfinite(d_tot) else float("nan"),
+        "D_total_yeh_hummer_cm2_s": d_tot + yh if yh is not None and np.isfinite(d_tot) else None,
         "yeh_hummer_correction_cm2_s": yh,
-        "fit": {"q_max_fit_per_angstrom": 1.0, "fit_range_ps": [0.1, 30.0],
+        "viscosity_mPa_s": viscosity,
+        "viscosity_source": source,
+        "water_topology": FORCE_FIELDS[cfg.forcefield].water_keys[cfg.water_model],
+        "fit": {"q_max_fit_per_angstrom": cfg.q_max_fit,
+                "q_min_fit_per_angstrom": Q_ZERO_TOL,  # excludes the q = 0 bin
+                "fit_range_ps": list(fit_range),
                 "weighting": "unweighted, free intercept",
                 "D_error_method": "polyfit covariance (fit scatter only; "
                                   "not a full statistical block error)"},
         "msd_cross_check": msd,
+        "solute_com_msd": solute_msd,
+        "D_solute_com_cm2_s": solute_msd.get("D_cm2_s"),
+        "D_solute_com_yeh_hummer_cm2_s": (solute_msd["D_cm2_s"] + yh
+                                           if solute_msd and yh is not None else None),
         "q_per_angstrom": arr(q),
         "gamma_total_meV": arr(gamma_tot),
         "gamma_H_meV": arr(gamma_h),
@@ -880,7 +1150,7 @@ def analyze_results(cfg, workdir, sqw_result):
         raise RuntimeError(f"S(q,w) hard validation failed: "
                            f"{ {k: checks[k] for k in hard} } (results.json saved)")
     if not np.isfinite(d_tot):
-        raise RuntimeError("Diffusion fit failed: <3 valid Gamma(q) points at q<1/A "
+        raise RuntimeError("Diffusion fit failed: <3 valid Gamma(q) points inside the configured q range "
                            "(results.json saved)")
     return {"results_json": str(results_path), "D_total_cm2_s": d_tot,
             "D_H_cm2_s": d_h, "D_total_m2_s": d_tot * CM2_PER_S_TO_M2_PER_S}
@@ -927,10 +1197,15 @@ def _outputs_present(result):
 def _params_match(cfg, name, stored):
     keys = STAGE_PARAMS[name]
     current = {k: getattr(cfg, k) for k in keys}
+    # Older manifests only supported AMBER and the fixed (unnamed-sequence)
+    # build. These omitted inputs have unambiguous historical values.
+    legacy = {"forcefield": "amber99sb", "sequence": "", "concentration_M": 0.0}
+    stored = {**{k: v for k, v in legacy.items() if k in keys}, **stored}
     return stored == current
 
 
-def run_all(cfg, run_dir, force=False, dry_run=False):
+def run_all(cfg, run_dir, force=False, dry_run=False, md_only=False):
+    requested_stages = STAGES[:5] if md_only else STAGES
     run_dir = Path(run_dir)
     manifest_path = run_dir / "manifest.json"
     cfg_dict = {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}
@@ -948,12 +1223,13 @@ def run_all(cfg, run_dir, force=False, dry_run=False):
               f"frame every {cfg.frame_fs} fs ({cfg.nsteps_prod} steps)")
         print(f"Disk estimate : {raw_gb:.2f} GB (single trajectory), "
               f"budget {cfg.disk_budget_gb} GB, {_free_gb(run_dir if run_dir.exists() else PROJECT_ROOT):.1f} GB free")
-        print(f"Dynasor       : window {cfg.window_ps} ps, step "
-              f"{cfg.window_step or 'window_size'}, q_max {cfg.q_max} /A, "
-              f"{cfg.num_q_bins} bins, <= {cfg.max_q_points} q-points")
-        print(f"mdrun         : -ntmpi 1 -ntomp {cfg.ntomp}, seed {cfg.seed}")
+        if not md_only:
+            print(f"Dynasor       : window {cfg.window_ps} ps, step "
+                  f"{cfg.window_step or 'window_size'}, q_max {cfg.q_max} /A, "
+                  f"{cfg.num_q_bins} bins, <= {cfg.max_q_points} q-points")
+        print(f"mdrun         : -ntmpi 1 -ntomp {cfg.ntomp}{' -reprod' if cfg.reproducible else ''}, seed {cfg.seed}")
         print("Stages:")
-        for i, (name, _) in enumerate(STAGES, 1):
+        for i, (name, _) in enumerate(requested_stages, 1):
             st = stages.get(name, {})
             done = st and _outputs_present(st.get("result", {})) and \
                 _params_match(cfg, name, st.get("params", {}))
@@ -969,7 +1245,7 @@ def run_all(cfg, run_dir, force=False, dry_run=False):
 
     results = {}
     rerun_from = False
-    for i, (name, func) in enumerate(STAGES, 1):
+    for i, (name, func) in enumerate(requested_stages, 1):
         st = stages.get(name, {})
         cached = (not force and not rerun_from and st
                   and _outputs_present(st.get("result", {}))
@@ -978,6 +1254,10 @@ def run_all(cfg, run_dir, force=False, dry_run=False):
             logger.info("[%d/7] %s: cached, skipping", i, name)
             results[name] = st["result"]
             continue
+        if not rerun_from:
+            for later_name, _ in STAGES[i-1:]:
+                stages.pop(later_name, None)
+            manifest_path.write_text(json.dumps({"stages": stages}, indent=2))
         rerun_from = True  # this stage and everything downstream re-runs
         workdir = run_dir / f"{i:02d}_{name}"
         logger.info("[%d/7] %s -> %s", i, name, workdir)
@@ -989,21 +1269,44 @@ def run_all(cfg, run_dir, force=False, dry_run=False):
                         "result": results[name]}
         manifest_path.write_text(json.dumps({"stages": stages}, indent=2, default=_json_default))
 
+    if md_only:
+        return results
     final = results["analyze_results"]
     logger.info("DONE. D_total = %.3e cm^2/s, D_H = %.3e cm^2/s. Results: %s",
                 final["D_total_cm2_s"], final["D_H_cm2_s"], final["results_json"])
     return results
 
 
+def add_fit_arguments(parser):
+    parser.add_argument("--fit-start-ps", type=float)
+    parser.add_argument("--fit-end-ps", type=float)
+    parser.add_argument("--q-max-fit", type=float, help="Diffusion fit upper cutoff in Å^-1")
+    parser.add_argument("--viscosity-mpa-s", type=float, help="Dynamic viscosity in mPa s")
+    parser.add_argument("--viscosity-source", help="Source for the state-point viscosity")
+
+
+def fit_overrides(args):
+    if (args.viscosity_mpa_s is None) != (args.viscosity_source is None):
+        raise ValueError("Provide --viscosity-mpa-s and --viscosity-source together")
+    keys = ("fit_start_ps", "fit_end_ps", "q_max_fit", "viscosity_mpa_s", "viscosity_source")
+    return {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_fit_arguments(p)
+    p.add_argument("--md-only", action="store_true", help="Stop after gated NVT production")
     p.add_argument("--molecule", default="glycine")
+    p.add_argument("--sequence", default="",
+                   help="peptide sequence of >=2 standard AAs (e.g. GG, AG); built via rdkit")
     p.add_argument("--forcefield", default="amber99sb")
-    p.add_argument("--water-model", default="tip4pew")
+    p.add_argument("--water-model", help="Defaults to TIP4P-Ew for AMBER and CHARMM TIP3P for CHARMM27")
     p.add_argument("--temperature", type=float, default=300.0)
     p.add_argument("--nmol", type=int, default=50)
     p.add_argument("--box-nm", type=float, default=5.4)
+    p.add_argument("--concentration", type=float, default=0.0, dest="concentration_M",
+                   help="if >0, size the box from nmol/concentration (M) instead of --box-nm")
     p.add_argument("--prod-ns", type=float, default=10.0)
     p.add_argument("--frame-fs", type=float, default=100.0)
     p.add_argument("--ntomp", type=int, default=12)
@@ -1019,6 +1322,8 @@ def main():
     p.add_argument("--selection", default="",
                    help="MDAnalysis selection for scattering atoms (default: all real atoms)")
     p.add_argument("--no-msd-check", action="store_true")
+    p.add_argument("--reproducible", action="store_true",
+                   help="mdrun -reprod (fixed thread count) for bitwise-reproducible trajectories")
     p.add_argument("--run-dir", default=None)
     p.add_argument("--project-root", default=str(PROJECT_ROOT))
     p.add_argument("--dry-run", action="store_true")
@@ -1026,19 +1331,20 @@ def main():
     a = p.parse_args()
 
     cfg = RunConfig(project_root=Path(a.project_root).resolve(),
-                    molecule=a.molecule, forcefield=a.forcefield,
+                    molecule=a.molecule, sequence=a.sequence, forcefield=a.forcefield,
                     water_model=a.water_model, temperature=a.temperature,
-                    nmol=a.nmol, box_nm=a.box_nm, prod_ns=a.prod_ns,
+                    nmol=a.nmol, box_nm=a.box_nm, concentration_M=a.concentration_M,
+                    prod_ns=a.prod_ns,
                     frame_fs=a.frame_fs, ntomp=a.ntomp, seed=a.seed,
                     window_ps=a.window_ps, window_step=a.window_step,
                     q_max=a.q_max, max_q_points=a.max_q_points,
                     num_q_bins=a.num_q_bins, disk_budget_gb=a.disk_budget_gb,
                     keep_intermediates=a.keep_intermediates, selection=a.selection,
-                    msd_check=not a.no_msd_check)
+                    msd_check=not a.no_msd_check, reproducible=a.reproducible, **fit_overrides(a))
     cfg.validate()
     run_dir = Path(a.run_dir).resolve() if a.run_dir else \
         Path(__file__).resolve().parent / "runs" / cfg.tag
-    run_all(cfg, run_dir, force=a.force, dry_run=a.dry_run)
+    run_all(cfg, run_dir, force=a.force, dry_run=a.dry_run, md_only=a.md_only)
 
 
 if __name__ == "__main__":
