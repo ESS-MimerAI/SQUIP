@@ -78,6 +78,11 @@ class GROMACSTrajectory:
         ts0 = self._universe.trajectory[0]
         self._cell: NDArray[float] = ts0.triclinic_dimensions.copy()
 
+        properties = ["positions"]
+        if ts0.has_velocities:
+            properties.append("velocities")
+        self._properties = tuple(properties)
+
         if check_cell and len(self._universe.trajectory) > 1:
             ts1 = self._universe.trajectory[1]
             if not np.allclose(
@@ -140,6 +145,22 @@ class GROMACSTrajectory:
     @property
     def n_atoms(self) -> int:
         return self._n_atoms
+
+    @property
+    def properties(self) -> tuple[str, ...]:
+        return self._properties
+
+    @property
+    def has_positions(self) -> bool:
+        return "positions" in self._properties
+
+    @property
+    def has_velocities(self) -> bool:
+        return "velocities" in self._properties
+
+    @property
+    def has_forces(self) -> bool:
+        return False
 
     @property
     def filename(self) -> str:

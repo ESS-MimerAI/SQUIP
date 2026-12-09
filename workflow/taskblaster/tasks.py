@@ -24,22 +24,28 @@ logger = logging.getLogger("squip_tasks")
 # ---------------------------------------------------------------------------
 
 def _find_gmx():
-    """Locate the GROMACS ``gmx`` executable."""
-    import shutil
-    gmx = shutil.which("gmx")
-    if gmx:
-        return gmx
-    # Common Windows installation paths
+    """Locate a GROMACS executable."""
+
+    # Native LUMI builds normally provide gmx_mpi, while standard
+    # installations commonly provide gmx.
+    for executable in ("gmx", "gmx_mpi"):
+        path = shutil.which(executable)
+        if path:
+            return path
+
+    # Common Windows installation paths.
     for candidate in [
         r"C:\util\gromacs\bin\gmx.exe",
         r"C:\Program Files\GROMACS\bin\gmx.exe",
     ]:
         if os.path.isfile(candidate):
             return candidate
+
     raise FileNotFoundError(
-        "Cannot find GROMACS 'gmx' executable. "
-        "Make sure it is on PATH or installed in a standard location."
+        "Cannot find a GROMACS executable named 'gmx' or 'gmx_mpi'. "
+        "On LUMI, load the GROMACS module before running the workflow."
     )
+
 
 
 _GMX = None  # cached path
@@ -65,8 +71,12 @@ def _run_gmx(args, input_text=None):
         logger.debug("STDOUT:\n%s", result.stdout[-2000:])
     if result.returncode != 0:
         raise RuntimeError(
-            f"GROMACS failed (rc={result.returncode}): gmx {' '.join(args)}\n"
-            f"STDERR (last 3000 chars):\n{result.stderr[-3000:]}"
+            f"GROMACS failed (rc={result.returncode}): "
+            f"gmx {' '.join(str(arg) for arg in args)}\n\n"
+            f"STDOUT (last 6000 chars):\n"
+            f"{result.stdout[-6000:]}\n\n"
+            f"STDERR (last 6000 chars):\n"
+            f"{result.stderr[-6000:]}"
         )
     return result
 
@@ -86,16 +96,44 @@ def _fix_topology_includes(top_file, ff_abs_dir):
     with open(top_file, "w") as fh:
         fh.write(content)
 
-
 def _update_topology_mol_count(top_file, mol_name, count):
-    """Update the molecule count in a GROMACS topology [ molecules ] section."""
+    """Update the molecule count in the topology [ molecules ] section."""
     import re
+
     with open(top_file) as fh:
-        content = fh.read()
-    pattern = rf'^(\s*{re.escape(mol_name)}\s+)\d+'
-    content = re.sub(pattern, rf'\g<1>{count}', content, flags=re.MULTILINE)
+        lines = fh.readlines()
+
+    in_molecules = False
+    replacements = 0
+
+    for index, line in enumerate(lines):
+        section = re.match(r"^\s*\[\s*([^\]]+)\s*\]", line)
+
+        if section:
+            in_molecules = section.group(1).strip().lower() == "molecules"
+            continue
+
+        if not in_molecules or line.lstrip().startswith(";"):
+            continue
+
+        entry = re.match(
+            rf"^(\s*{re.escape(mol_name)}[ \t]+)\d+([ \t]*(?:;.*)?(?:\n)?)$",
+            line,
+        )
+
+        if entry:
+            lines[index] = f"{entry.group(1)}{count}{entry.group(2)}"
+            replacements += 1
+
+    if replacements != 1:
+        raise RuntimeError(
+            f"Expected exactly one {mol_name!r} entry in the "
+            f"[ molecules ] section of {top_file}; found {replacements}"
+        )
+
     with open(top_file, "w") as fh:
-        fh.write(content)
+        fh.writelines(lines)
+
 
 
 _WATERMODELS_DAT = """\
