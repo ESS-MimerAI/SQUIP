@@ -104,6 +104,7 @@ class RunConfig:
     q_max: float = 2.5
     max_q_points: int = 500
     num_q_bins: int = 30
+    n_blocks: int = 5         # contiguous time blocks for block-averaged errors
     disk_budget_gb: float = 40.0
     keep_intermediates: bool = False
     selection: str = ""       # optional MDAnalysis selection for scattering groups
@@ -152,6 +153,8 @@ class RunConfig:
             raise ValueError("prod_ns, nmol, box_nm must be positive")
         if self.concentration_M < 0:
             raise ValueError("concentration_M must be >= 0")
+        if self.n_blocks < 1:
+            raise ValueError("n_blocks must be >= 1")
 
     @property
     def solute_label(self):
@@ -200,9 +203,9 @@ STAGE_PARAMS = {
     "npt_equilibrate": ("forcefield", "temperature", "seed", "reproducible"),
     "production_md": ("forcefield", "temperature", "prod_ns", "frame_fs", "dt_fs", "seed", "reproducible"),
     "compute_sqw": ("window_ps", "window_step", "q_max", "max_q_points",
-                    "num_q_bins", "selection"),
+                    "num_q_bins", "n_blocks", "selection"),
     "analyze_results": ("window_ps", "window_step", "q_max", "max_q_points",
-                        "num_q_bins", "selection", "msd_check", "fit_start_ps", "fit_end_ps",
+                        "num_q_bins", "n_blocks", "selection", "msd_check", "fit_start_ps", "fit_end_ps",
                         "q_max_fit", "viscosity_mpa_s", "viscosity_source"),
 }
 
@@ -880,20 +883,33 @@ def compute_sqw(cfg, workdir, prod_result):
                 n_frames, dt_fs, window_size, cfg.window_ps, window_step,
                 cfg.q_max, cfg.max_q_points, f0_expected)
 
+    # Contiguous, equally long time blocks. Dynasor runs once per block on one
+    # shared set of q-points; the full-run result is the block average, so the
+    # block errors cost no extra Dynasor time. Adjacent blocks share one frame.
+    block_len = (n_frames - 1) // cfg.n_blocks
+    if block_len < window_size:
+        raise RuntimeError(f"{cfg.n_blocks} blocks of {block_len} frames are shorter than "
+                           f"the {window_size}-frame window; lower --n-blocks")
+    block_trajs = None
+    if cfg.n_blocks > 1:
+        block_trajs = [GROMACSTrajectory(topology=tpr, trajectory=xtc, atomic_indices=groups,
+                                         frame_start=k * block_len,
+                                         frame_stop=(k + 1) * block_len + 1)
+                       for k in range(cfg.n_blocks)]
+        logger.info("Dynasor: %d blocks of %d frames (%.0f ps), %d windows each",
+                    cfg.n_blocks, block_len, block_len * dt_fs / 1000.0,
+                    1 + (block_len - window_size) // window_step)
+
     sample_avg, arrays_path = compute_and_save_sqw(
         traj, dt_fs, cfg.prefix, str(workdir),
         q_max=cfg.q_max, max_q_points=cfg.max_q_points,
         window_size=window_size, window_step=window_step,
-        num_q_bins=cfg.num_q_bins)
-
-    # Persist the per-type hydrogen incoherent F(q,t) for a QENS-style D fit.
-    if hasattr(sample_avg, "Fqt_incoh_H"):
-        data = dict(np.load(arrays_path))
-        data["Fqt_incoh_H"] = np.asarray(sample_avg.Fqt_incoh_H)
-        np.savez(arrays_path, **data)
+        num_q_bins=cfg.num_q_bins, block_trajs=block_trajs)
 
     box_nm = float(traj.cell[0, 0] / 10.0)
-    return {"arrays_npz": arrays_path,
+    return {"arrays_npz": arrays_path, "n_blocks": cfg.n_blocks,
+            "block_frames": int(block_len), "n_selected_atoms": int(n_selected),
+            "n_atoms_total": int(u.atoms.n_atoms),
             "averaged_npz": str(workdir / f"{cfg.prefix}_sqw_averaged.npz"),
             "neutron_npz": str(workdir / f"{cfg.prefix}_sqw_neutron.npz"),
             "tpr": tpr, "xtc": xtc, "box_nm": box_nm,
@@ -962,6 +978,62 @@ def _yeh_hummer(temperature, box_nm, viscosity_mpa_s):
     return corr_m2_s * 1e4  # cm^2/s
 
 
+def _msd_fft(x):
+    """Multi-origin MSD of x[frame, particle, 3], averaged over particles."""
+    n = x.shape[0]
+    f = np.fft.rfft(x, n=2 * n, axis=0)
+    acf = np.fft.irfft(f * f.conj(), axis=0)[:n].sum(axis=2)
+    s2 = acf / (n - np.arange(n))[:, None]
+    d = (x ** 2).sum(axis=2)
+    d = np.concatenate([d, np.zeros((1, d.shape[1]))])
+    q = 2.0 * d.sum(axis=0)
+    s1 = np.empty_like(s2)
+    for m in range(n):
+        q = q - d[m - 1] - d[n - m]
+        s1[m] = q / (n - m)
+    return (s1 - 2.0 * s2).mean(axis=1)
+
+
+def _msd_fit_window(block_ps):
+    """Lag window for the MSD slope: 20-200 ps, shrunk for short blocks."""
+    return (min(20.0, 0.1 * block_ps), min(200.0, 0.5 * block_ps))
+
+
+def _block_d(disp, dt_ps, n_blocks, fit_ps=None):
+    """D (cm^2/s) per contiguous block from the multi-origin MSD slope.
+
+    disp[frame, particle, 3] are unwrapped displacements in Angstrom.
+    """
+    out = []
+    for block in np.array_split(disp, n_blocks):
+        msd = _msd_fft(np.asarray(block, dtype=np.float64))
+        t = np.arange(len(msd)) * dt_ps
+        lo, hi = fit_ps if fit_ps is not None else _msd_fit_window(t[-1])
+        m = (t >= lo) & (t <= hi)
+        out.append(np.polyfit(t[m], msd[m], 1)[0] / 6.0 * 1e-4)
+    return np.array(out)
+
+
+def _block_msd_summary(disp, dt_ps, n_blocks, d_single_origin):
+    """Result fields for an MSD-based D: block mean +/- SEM where possible."""
+    out = {"D_single_origin_cm2_s": float(d_single_origin)}
+    block_frames = len(disp) // max(n_blocks, 1)
+    if n_blocks >= 2 and block_frames >= 50:
+        d = _block_d(disp, dt_ps, n_blocks)
+        lo, hi = _msd_fit_window((block_frames - 1) * dt_ps)
+        out.update({"D_cm2_s": float(d.mean()),
+                    "D_sem_cm2_s": float(d.std(ddof=1) / np.sqrt(len(d))),
+                    "D_blocks_cm2_s": [float(v) for v in d],
+                    "n_blocks": int(n_blocks), "fit_lag_ps": [float(lo), float(hi)],
+                    "method": "multi-origin Einstein MSD/6 per contiguous block; "
+                              "mean and standard error over blocks"})
+    else:
+        out.update({"D_cm2_s": float(d_single_origin),
+                    "method": "single-origin Einstein MSD/6, 2nd-half fit "
+                              "(trajectory too short for block averaging)"})
+    return out
+
+
 def _msd_cross_check(cfg, prod_result, workdir):
     """Independent Einstein-MSD D for water oxygen (MDAnalysis, PBC-unwrapped).
 
@@ -983,6 +1055,10 @@ def _msd_cross_check(cfg, prod_result, workdir):
         unwrapped = ref.copy()
         prev = ref.copy()
         msd = np.zeros(n)
+        # Keep the unwrapped displacements about every 1 ps for the
+        # multi-origin block estimate (every frame would need several GB).
+        stride = max(1, int(round(1.0 / dt_ps)))
+        kept = np.zeros(((n - 1) // stride + 1, len(ow), 3), np.float32)
         for i, ts in enumerate(u.trajectory):
             cur = ow.positions
             if i > 0:
@@ -992,6 +1068,8 @@ def _msd_cross_check(cfg, prod_result, workdir):
                 unwrapped += disp
             prev = cur.copy()
             msd[i] = np.mean(np.sum((unwrapped - ref) ** 2, axis=1))
+            if i % stride == 0:
+                kept[i // stride] = unwrapped - ref
         time_ps = np.arange(n) * dt_ps
         mask = time_ps >= 0.5 * time_ps[-1]  # second half: diffusive regime
         slope, intercept = np.polyfit(time_ps[mask], msd[mask], 1)
@@ -999,9 +1077,10 @@ def _msd_cross_check(cfg, prod_result, workdir):
         np.savetxt(workdir / "msd_water_O.xvg",
                    np.column_stack([time_ps, msd]),
                    header="time_ps  MSD_Angstrom2 (water O, unwrapped)")
-        logger.info("MSD cross-check (water O): D = %.3e cm^2/s", d_cm2)
-        return {"water_O": {"D_cm2_s": float(d_cm2),
-                            "method": "Einstein MSD/6, 2nd-half fit, PBC-unwrapped"}}
+        out = _block_msd_summary(kept, dt_ps * stride, cfg.n_blocks, d_cm2)
+        out["n_molecules"] = int(len(ow))
+        logger.info("MSD cross-check (water O): D = %.3e cm^2/s", out["D_cm2_s"])
+        return {"water_O": out}
     except Exception as exc:
         logger.warning("MSD cross-check skipped: %s", exc)
         return {"error": str(exc)}
@@ -1021,6 +1100,7 @@ def _solute_com_msd(cfg, prod_result, workdir):
     prev = sol.positions.copy()
     displacement = np.zeros_like(prev, dtype=float)
     msd = np.empty(len(u.trajectory))
+    com_disp = np.zeros((len(u.trajectory), len(molecule_ids), 3), np.float32)
     for i, ts in enumerate(u.trajectory):
         cur = sol.positions
         delta = cur - prev
@@ -1034,13 +1114,163 @@ def _solute_com_msd(cfg, prod_result, workdir):
             for axis in displacement.T
         ])
         msd[i] = np.mean(np.sum(com_delta**2, axis=1))
+        com_disp[i] = com_delta
     time_ps = np.arange(len(msd)) * u.trajectory.dt
     mask = time_ps >= 0.5 * time_ps[-1]
     slope = np.polyfit(time_ps[mask], msd[mask], 1)[0]
     np.savetxt(workdir / "msd_solute_com.xvg", np.column_stack([time_ps, msd]),
                header="time_ps  MSD_Angstrom2 (peptide molecular COM, unwrapped)")
-    return {"D_cm2_s": float(slope / 6.0 * 1e-4), "n_molecules": len(molecule_ids),
-            "selection": PEPTIDE_SELECTION, "method": "Molecular COM Einstein MSD/6, 2nd-half fit"}
+    out = _block_msd_summary(com_disp, u.trajectory.dt, cfg.n_blocks, slope / 6.0 * 1e-4)
+    out.update({"n_molecules": len(molecule_ids), "selection": PEPTIDE_SELECTION,
+                "observable": "molecular centre of mass"})
+    return out
+
+
+def q_fit_values(arrays_path, data=None):
+    """Q to use in Gamma = hbar D Q^2 for each bin, and how it was obtained.
+
+    Dynasor labels a bin by its centre, but the q-vectors inside generally sit
+    elsewhere (the first non-empty bin of a cubic cell holds only 2*pi/L), so
+    the fit uses the root-mean-square |q| of the vectors actually averaged.
+    Arrays written before this was stored fall back to the raw q-points.
+    """
+    data = np.load(arrays_path) if data is None else data
+    if "q_rms" in data:
+        return np.asarray(data["q_rms"], dtype=float), "rms |q| of the q-vectors in each bin"
+    raw = Path(str(arrays_path).replace("_sqw_arrays.npz", "_sqw_raw.npz"))
+    if raw.is_file():
+        _add_scripts_sqw_to_path(PROJECT_ROOT)
+        from compute_sqw import bin_q_statistics
+        q_points = np.load(raw, allow_pickle=True)["data_dict"].item()["q_points"]
+        centre, _, q_rms, _ = bin_q_statistics(q_points, len(data["q_norms"]))
+        if np.allclose(centre, data["q_norms"]):
+            return q_rms, "rms |q| of the q-vectors in each bin (from the raw q-points)"
+    return (np.asarray(data["q_norms"], dtype=float),
+            "bin centre (no q-vector statistics available; biased at low q)")
+
+
+def _fit_partial(q_fit, time_fs, fqt, fqt_blocks, fit_range, q_max_fit):
+    """Gamma(q) and D for one incoherent partial, with block errors if available.
+
+    fqt is NOT renormalised: its q -> 0, t = 0 value is the number fraction of
+    the selected atoms, which the single-exponential amplitude absorbs.
+    """
+    gamma = _fit_gamma(q_fit, time_fs, fqt, fit_range)
+    d, d_err, n = _fit_D(q_fit, gamma, q_max_fit)
+    out = {"D_cm2_s": d, "D_fit_scatter_cm2_s": d_err, "n_q_points_fit": n,
+           "f_q_t0": float(np.nanmedian(np.real(fqt[:, 0]))),
+           "gamma_meV": gamma, "decay_rate_per_ps": gamma / HBAR_MEV_PS}
+    if fqt_blocks is not None and len(fqt_blocks) >= 2:
+        g_b = np.array([_fit_gamma(q_fit, time_fs, f, fit_range) for f in fqt_blocks])
+        d_b = np.array([_fit_D(q_fit, g, q_max_fit)[0] for g in g_b])
+        nb = len(d_b)
+        out.update({
+            "D_block_mean_cm2_s": float(np.mean(d_b)),
+            "D_block_sem_cm2_s": float(np.std(d_b, ddof=1) / np.sqrt(nb)),
+            "D_blocks_cm2_s": d_b,
+            "n_blocks": nb,
+            "gamma_block_mean_meV": np.mean(g_b, axis=0),
+            "gamma_block_sem_meV": np.std(g_b, axis=0, ddof=1) / np.sqrt(nb),
+        })
+    return out
+
+
+def species_partials(all_arrays, solute_arrays, fit_range, q_max_fit):
+    """Total, all-H, solute-H and water-H D from the two saved analyses.
+
+    Water-H is the all-H incoherent F(q,t) minus the solute-H one, formed
+    BEFORE any normalisation or fit: both are normalised by the same total
+    atom count, so the difference is the water-H partial on the same scale.
+    The two files must share q-vectors, bins, time grid and block layout.
+    """
+    a, s = np.load(all_arrays), np.load(solute_arrays)
+    compat = {}
+    for key in ("q_norms", "time_fs", "q_rms", "q_count"):
+        if key in a and key in s:
+            compat[f"same_{key}"] = bool(a[key].shape == s[key].shape
+                                         and np.allclose(a[key], s[key], equal_nan=True))
+    raws = [Path(str(f).replace("_sqw_arrays.npz", "_sqw_raw.npz"))
+            for f in (all_arrays, solute_arrays)]
+    if all(r.is_file() for r in raws):
+        qa, qs = (np.load(r, allow_pickle=True)["data_dict"].item()["q_points"] for r in raws)
+        compat["same_q_vectors"] = bool(qa.shape == qs.shape and np.allclose(qa, qs))
+    if "Fqt_incoh_H" not in a or "Fqt_incoh_H" not in s:
+        return {"error": "Fqt_incoh_H missing from one of the analyses", "compatibility": compat}
+    have_blocks = "Fqt_incoh_H_blocks" in a and "Fqt_incoh_H_blocks" in s
+    if have_blocks:
+        compat["same_block_layout"] = bool(
+            a["Fqt_incoh_H_blocks"].shape == s["Fqt_incoh_H_blocks"].shape)
+        have_blocks = compat["same_block_layout"]
+    # Same normalisation: the q -> 0, t = 0 values are number fractions of one
+    # total, so water-H must be a positive, q-independent fraction.
+    q = a["q_norms"]
+    real = np.isfinite(q) & (q > Q_ZERO_TOL)
+    f0_water = (a["Fqt_incoh_H"][:, 0] - s["Fqt_incoh_H"][:, 0])[real]
+    f0_water = f0_water[np.isfinite(f0_water)]          # empty q-bins are NaN
+    compat["water_H_fraction_positive_and_q_independent"] = bool(
+        f0_water.size > 0 and np.all(f0_water > 0)
+        and np.allclose(f0_water, f0_water[0], rtol=1e-6))
+    if not all(compat.values()):
+        return {"error": "the two analyses are not compatible; no subtraction done",
+                "compatibility": compat}
+
+    q_fit, q_def = q_fit_values(all_arrays, a)
+    t = a["time_fs"]
+    partials = {
+        "total": (a["Fqt_incoh"], a["Fqt_incoh_blocks"] if "Fqt_incoh_blocks" in a else None),
+        "all_H": (a["Fqt_incoh_H"], a["Fqt_incoh_H_blocks"] if have_blocks else None),
+        "solute_H": (s["Fqt_incoh_H"], s["Fqt_incoh_H_blocks"] if have_blocks else None),
+        "water_H": (a["Fqt_incoh_H"] - s["Fqt_incoh_H"],
+                    a["Fqt_incoh_H_blocks"] - s["Fqt_incoh_H_blocks"] if have_blocks else None),
+        "solute_total": (s["Fqt_incoh"],
+                         s["Fqt_incoh_blocks"] if "Fqt_incoh_blocks" in s else None),
+    }
+    out = {name: _fit_partial(q_fit, t, f, fb, fit_range, q_max_fit)
+           for name, (f, fb) in partials.items()}
+    out["compatibility"] = compat
+    out["q_definition"] = q_def
+    out["water_H_definition"] = ("all-H minus solute-H incoherent F(q,t), subtracted before "
+                                 "normalisation; both normalised by the total atom count")
+    out["sources"] = {"all_atoms": str(all_arrays), "solute": str(solute_arrays)}
+    return out
+
+
+def _sibling_all_atom_arrays(cfg, arrays):
+    """The all-atom arrays file of the same run, if this is the solute analysis."""
+    if cfg.selection.strip() not in ("not resname SOL", PEPTIDE_SELECTION):
+        return None
+    name = Path(arrays).name
+    if "_solute_sqw_arrays.npz" not in name:
+        return None
+    sibling = Path(arrays).with_name(name.replace("_solute_sqw_arrays.npz", "_sqw_arrays.npz"))
+    return sibling if sibling.is_file() else None
+
+
+def _jsonable(obj):
+    """Arrays -> lists, NaN -> None, and a *_m2_s twin for every *_cm2_s value."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            out[k] = _jsonable(v)
+            if isinstance(k, str) and "_cm2_s" in k and v is not None:
+                twin = k.replace("_cm2_s", "_m2_s")
+                if twin not in obj:
+                    arr = np.asarray(v, dtype=float) * 1e-4
+                    out[twin] = _jsonable(arr if arr.ndim else float(arr))
+        return out
+    if isinstance(obj, np.ndarray):
+        return [_jsonable(v) for v in obj.tolist()]
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, (np.floating, float)):
+        return float(obj) if np.isfinite(obj) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
 
 
 def analyze_results(cfg, workdir, sqw_result):
@@ -1084,14 +1314,36 @@ def analyze_results(cfg, workdir, sqw_result):
             np.count_nonzero((time_ps >= cfg.fit_start_ps) & (time_ps <= cfg.fit_end_ps)) < 3):
         raise ValueError(f"Fit interval {fit_range} ps is outside the available lags "
                          "or contains fewer than three samples")
-    gamma_tot = _fit_gamma(q, time_fs, data["Fqt_incoh"], fit_range)
-    d_tot, d_tot_err, n_tot = _fit_D(q, gamma_tot, cfg.q_max_fit)
+    # Fit against the q actually represented in each bin, not the bin centre.
+    q_fit, q_definition = q_fit_values(arrays, data)
+    blocks = lambda key: data[key] if key in data else None  # noqa: E731
+    fit_tot = _fit_partial(q_fit, time_fs, data["Fqt_incoh"], blocks("Fqt_incoh_blocks"),
+                           fit_range, cfg.q_max_fit)
+    gamma_tot = fit_tot["gamma_meV"]
+    d_tot, d_tot_err, n_tot = (fit_tot["D_cm2_s"], fit_tot["D_fit_scatter_cm2_s"],
+                               fit_tot["n_q_points_fit"])
     d_h = d_h_err = float("nan")
     n_h = 0
     gamma_h = None
+    fit_h = {}
     if "Fqt_incoh_H" in data:
-        gamma_h = _fit_gamma(q, time_fs, data["Fqt_incoh_H"], fit_range)
-        d_h, d_h_err, n_h = _fit_D(q, gamma_h, cfg.q_max_fit)
+        fit_h = _fit_partial(q_fit, time_fs, data["Fqt_incoh_H"], blocks("Fqt_incoh_H_blocks"),
+                             fit_range, cfg.q_max_fit)
+        gamma_h = fit_h["gamma_meV"]
+        d_h, d_h_err, n_h = fit_h["D_cm2_s"], fit_h["D_fit_scatter_cm2_s"], fit_h["n_q_points_fit"]
+
+    # Species-resolved row (total, all-H, solute-H, water-H) once both the
+    # all-atom and the solute analysis of this run exist.
+    species = None
+    sibling = _sibling_all_atom_arrays(cfg, arrays)
+    if sibling is not None:
+        species = species_partials(sibling, arrays, fit_range, cfg.q_max_fit)
+        if "error" in species:
+            logger.warning("Species partials: %s (%s)", species["error"], species["compatibility"])
+        else:
+            logger.info("Species D (cm^2/s): " + ", ".join(
+                f"{k} {species[k]['D_cm2_s']:.3e}"
+                for k in ("total", "all_H", "solute_H", "water_H")))
 
     box_nm = sqw_result.get("box_nm", cfg.box_nm)
     viscosity, source = _viscosity(cfg)
@@ -1112,6 +1364,13 @@ def analyze_results(cfg, workdir, sqw_result):
         "D_total_cm2_s": d_tot, "D_total_err_cm2_s": d_tot_err,
         "D_total_m2_s": d_tot * CM2_PER_S_TO_M2_PER_S,
         "D_H_cm2_s": d_h, "D_H_err_cm2_s": d_h_err,
+        "D_total_block_mean_cm2_s": fit_tot.get("D_block_mean_cm2_s"),
+        "D_total_block_sem_cm2_s": fit_tot.get("D_block_sem_cm2_s"),
+        "D_total_blocks_cm2_s": fit_tot.get("D_blocks_cm2_s"),
+        "D_H_block_mean_cm2_s": fit_h.get("D_block_mean_cm2_s"),
+        "D_H_block_sem_cm2_s": fit_h.get("D_block_sem_cm2_s"),
+        "D_H_blocks_cm2_s": fit_h.get("D_blocks_cm2_s"),
+        "n_blocks": fit_tot.get("n_blocks", 1),
         "n_q_points_total_fit": n_tot, "n_q_points_H_fit": n_h,
         "D_total_yeh_hummer_cm2_s": d_tot + yh if yh is not None and np.isfinite(d_tot) else None,
         "yeh_hummer_correction_cm2_s": yh,
@@ -1122,16 +1381,26 @@ def analyze_results(cfg, workdir, sqw_result):
                 "q_min_fit_per_angstrom": Q_ZERO_TOL,  # excludes the q = 0 bin
                 "fit_range_ps": list(fit_range),
                 "weighting": "unweighted, free intercept",
-                "D_error_method": "polyfit covariance (fit scatter only; "
-                                  "not a full statistical block error)"},
+                "q_definition": q_definition,
+                "D_err_method": "polyfit covariance (fit scatter only)",
+                "D_block_sem_method": "D refitted in each contiguous time block; "
+                                      "standard error of the block values"},
         "msd_cross_check": msd,
         "solute_com_msd": solute_msd,
         "D_solute_com_cm2_s": solute_msd.get("D_cm2_s"),
+        "D_solute_com_sem_cm2_s": solute_msd.get("D_sem_cm2_s"),
         "D_solute_com_yeh_hummer_cm2_s": (solute_msd["D_cm2_s"] + yh
                                            if solute_msd and yh is not None else None),
-        "q_per_angstrom": arr(q),
+        "q_per_angstrom": arr(q_fit),
+        "q_bin_centre_per_angstrom": arr(q),
+        "q_bin_count": data["q_count"] if "q_count" in data else None,
         "gamma_total_meV": arr(gamma_tot),
         "gamma_H_meV": arr(gamma_h),
+        "gamma_total_block_sem_meV": fit_tot.get("gamma_block_sem_meV"),
+        "gamma_H_block_sem_meV": fit_h.get("gamma_block_sem_meV"),
+        "decay_rate_total_per_ps": fit_tot["decay_rate_per_ps"],
+        "decay_rate_H_per_ps": fit_h.get("decay_rate_per_ps"),
+        "species": species,
         "checks": checks,
         "f_incoh_t0_expected": f0_expected,
         "sqw": {k: v for k, v in sqw_result.items() if not k.endswith("_npz")},
@@ -1139,7 +1408,7 @@ def analyze_results(cfg, workdir, sqw_result):
         "provenance": _provenance(cfg.project_root),
     }
     results_path = workdir / "results.json"
-    _write(results_path, json.dumps(results, indent=2, default=_json_default))
+    _write(results_path, json.dumps(_jsonable(results), indent=2, default=_json_default))
     logger.info("Results written to %s", results_path)
     logger.info("D_total = %.3e (+-%.1e) cm^2/s ; D_H = %.3e cm^2/s",
                 d_tot, d_tot_err, d_h)
@@ -1309,6 +1578,8 @@ def main():
                    help="if >0, size the box from nmol/concentration (M) instead of --box-nm")
     p.add_argument("--prod-ns", type=float, default=10.0)
     p.add_argument("--frame-fs", type=float, default=100.0)
+    p.add_argument("--dt-fs", type=float, default=2.0,
+                   help="production timestep in fs (equilibration stages stay at 2 fs)")
     p.add_argument("--ntomp", type=int, default=12)
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--window-ps", type=float, default=60.0)
@@ -1317,6 +1588,8 @@ def main():
     p.add_argument("--q-max", type=float, default=2.5)
     p.add_argument("--max-q-points", type=int, default=500)
     p.add_argument("--num-q-bins", type=int, default=30)
+    p.add_argument("--n-blocks", type=int, default=5,
+                   help="contiguous time blocks for block-averaged Gamma(q) and D errors")
     p.add_argument("--disk-budget-gb", type=float, default=40.0)
     p.add_argument("--keep-intermediates", action="store_true")
     p.add_argument("--selection", default="",
@@ -1335,10 +1608,10 @@ def main():
                     water_model=a.water_model, temperature=a.temperature,
                     nmol=a.nmol, box_nm=a.box_nm, concentration_M=a.concentration_M,
                     prod_ns=a.prod_ns,
-                    frame_fs=a.frame_fs, ntomp=a.ntomp, seed=a.seed,
+                    frame_fs=a.frame_fs, dt_fs=a.dt_fs, ntomp=a.ntomp, seed=a.seed,
                     window_ps=a.window_ps, window_step=a.window_step,
                     q_max=a.q_max, max_q_points=a.max_q_points,
-                    num_q_bins=a.num_q_bins, disk_budget_gb=a.disk_budget_gb,
+                    num_q_bins=a.num_q_bins, n_blocks=a.n_blocks, disk_budget_gb=a.disk_budget_gb,
                     keep_intermediates=a.keep_intermediates, selection=a.selection,
                     msd_check=not a.no_msd_check, reproducible=a.reproducible, **fit_overrides(a))
     cfg.validate()

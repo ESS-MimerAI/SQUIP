@@ -18,6 +18,7 @@ The MSD curves are cached in <run>/07_analyze_results_all/com_msd.npz.
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -31,7 +32,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from pipeline import HBAR_MEV_PS, PEPTIDE_SELECTION, _fit_gamma
+from pipeline import (HBAR_MEV_PS, PEPTIDE_SELECTION, _block_d, _fit_gamma, _msd_fft,
+                      q_fit_values)
 
 HBAR_MEV_FS = HBAR_MEV_PS * 1000.0
 A2_PS_TO_CM2_S = 1e-4
@@ -62,32 +64,7 @@ def hwhm(energy, spectrum):
 # Centre-of-mass MSD, multi-origin, with block errors
 # --------------------------------------------------------------------------
 
-def _msd_fft(x):
-    """Multi-origin MSD of x[frame, particle, 3], averaged over particles."""
-    n = x.shape[0]
-    f = np.fft.rfft(x, n=2 * n, axis=0)
-    acf = np.fft.irfft(f * f.conj(), axis=0)[:n].sum(axis=2)
-    norm = (n - np.arange(n))[:, None]
-    s2 = acf / norm
-    d = (x ** 2).sum(axis=2)
-    d = np.concatenate([d, np.zeros((1, d.shape[1]))])
-    q = 2.0 * d.sum(axis=0)
-    s1 = np.empty_like(s2)
-    for m in range(n):
-        q = q - d[m - 1] - d[n - m]
-        s1[m] = q / (n - m)
-    return (s1 - 2.0 * s2).mean(axis=1)
-
-
-def _block_d(com, dt_ps, n_blocks, fit_ps):
-    """D (cm^2/s) per block from a linear fit of the block MSD over fit_ps."""
-    out = []
-    for block in np.array_split(com, n_blocks):
-        msd = _msd_fft(block.astype(np.float64))
-        t = np.arange(len(msd)) * dt_ps
-        m = (t >= fit_ps[0]) & (t <= fit_ps[1])
-        out.append(np.polyfit(t[m], msd[m], 1)[0] / 6.0 * A2_PS_TO_CM2_S)
-    return np.array(out)
+# _msd_fft and _block_d now live in pipeline.py (shared with the analysis stage).
 
 
 def com_msd(run, cache, water_stride=10, n_blocks=5, fit_ps=(20.0, 200.0)):
@@ -98,11 +75,13 @@ def com_msd(run, cache, water_stride=10, n_blocks=5, fit_ps=(20.0, 200.0)):
     u = mda.Universe(str(prod / "prod.tpr"), str(prod / "prod.xtc"))
     atoms = u.atoms
     solute = u.select_atoms(PEPTIDE_SELECTION)
-    is_solute_res = np.zeros(len(u.residues), bool)
-    is_solute_res[np.unique(solute.resindices)] = True
-    water_res = np.array([r.ix for r in u.residues
-                          if not is_solute_res[r.ix] and len(r.atoms) >= 3])
-    res = atoms.resindices
+    # Group by topology molecule, not residue: a dipeptide is two residues.
+    _, res = np.unique(atoms.molnums, return_inverse=True)
+    n_mol = res.max() + 1
+    is_solute_res = np.zeros(n_mol, bool)
+    is_solute_res[np.unique(res[solute.indices])] = True
+    size = np.bincount(res)
+    water_res = np.nonzero(~is_solute_res & (size >= 3))[0]
     mass = atoms.masses
     mres = np.bincount(res, weights=mass)
     n_frames = len(u.trajectory)
@@ -157,14 +136,22 @@ def main():
     a = p.parse_args()
 
     run = a.run.resolve()
-    tag = run.name
-    sqw = run / "06_compute_sqw"
-    all_ = np.load(sqw / f"{tag}_sqw_arrays.npz")
-    sol = np.load(sqw / f"{tag}_solute_sqw_arrays.npz")
     outdir = run / "07_analyze_results_all"
+    # Read the array paths the pipeline recorded, so custom run-directory
+    # names work (the file prefix is the state-point tag, not the directory).
+    meta_all = json.loads((outdir / "results.json").read_text())
+    meta_sol = json.loads((run / "07_analyze_results" / "results.json").read_text())
+    if not meta_sol["config"].get("selection"):
+        sys.exit("07_analyze_results/ does not hold a solute-only analysis")
+    all_ = np.load(meta_all["arrays_npz"])
+    sol = np.load(meta_sol["arrays_npz"])
+    cfg = meta_all["config"]
+    solute_name = cfg.get("sequence") or cfg.get("molecule")
+    tag = f"{solute_name} / {cfg.get('forcefield')} / {cfg.get('water_model')} / {cfg.get('temperature'):g} K"
     out = a.out or outdir / "species_validation.png"
 
-    q = all_["q_norms"]
+    # Actual (rms) |q| of the vectors in each bin, not the bin-centre label.
+    q, _ = q_fit_values(meta_all["arrays_npz"], all_)
     t = all_["time_fs"]
     w = all_["omega_rad_per_fs"]
     e = all_["omega_meV"]
@@ -180,7 +167,7 @@ def main():
     gamma = {k: _fit_gamma(q, t, v, tuple(a.fit_ps)) for k, v in f.items()}
     width = {k: np.array([hwhm(e, row) for row in v]) for k, v in s.items()}
 
-    style = {"water": ("tab:blue", "water H"), "solute": ("tab:red", "glycine H"),
+    style = {"water": ("tab:blue", "water H"), "solute": ("tab:red", f"{solute_name} H"),
              "sum": ("k", "sum (all H)")}
     iq = int(np.nanargmin(np.abs(q - a.q)))
     n_ratio = f["water"][iq, 0] / f["solute"][iq, 0]
@@ -199,7 +186,7 @@ def main():
         c, label = style[k]
         ax.plot(ee, sym(s[k][iq]), "-", color=c, lw=1.6, marker="o", ms=2.5, label=label)
     ax.plot(ee, n_ratio * sym(s["solute"][iq]), "--", color="tab:red", lw=1.2,
-            label=f"glycine H x {n_ratio:.1f} (per-H scale of water)")
+            label=f"{solute_name} H x {n_ratio:.1f} (per-H scale of water)")
     for k in ("water", "solute"):
         g = HBAR_MEV_PS * d_com[k][0] / A2_PS_TO_CM2_S * q[iq] ** 2
         scale = n_ratio if k == "solute" else 1.0
@@ -249,7 +236,7 @@ def main():
     for k in ("water", "solute"):
         print(f"  {k:6s} D = {d_com[k][0]:.3e} +/- {d_com[k][1]:.3e} cm^2/s   blocks:",
               " ".join(f"{v*1e5:.2f}" for v in msd[f"D_{k}_blocks"]))
-    print("\n   Q    Q^2   | Gamma_fit/(hbar D_COM Q^2):  water  glycine | HWHM ratio: water  glycine")
+    print("\n   Q    Q^2   | Gamma_fit/(hbar D_COM Q^2):  water  solute | HWHM ratio: water  solute")
     for i in np.nonzero(sel)[0]:
         pred = {k: HBAR_MEV_PS * d_com[k][0] / A2_PS_TO_CM2_S * q2[i] for k in d_com}
         print(f"  {q[i]:.3f} {q2[i]:.3f} |  {gamma['water'][i]/pred['water']:.3f}   "

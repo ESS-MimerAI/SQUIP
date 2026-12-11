@@ -73,6 +73,58 @@ def _resolve_xtc(base, use_fixed_box, allow_npt):
     raise FileNotFoundError(f"Trajectory not found: {npt}")
 
 
+def bin_q_statistics(q_points, num_q_bins):
+    """Per-bin statistics of the q-vectors that Dynasor averages into each bin.
+
+    Dynasor labels a spherical bin by its CENTRE. The reciprocal-lattice
+    vectors inside a bin generally do not sit at the centre (the first
+    non-empty bin of a cubic cell holds only |q| = 2*pi/L), so a fit of
+    Gamma = hbar D q^2 must use the q actually represented. Uses the same bin
+    edges as ``dynasor.post_processing.spherical_average``.
+
+    Returns (q_centre, q_mean, q_rms, q_count); empty bins are NaN / 0.
+    q_rms = sqrt(<|q|^2>) is the value to use in a q^2 fit.
+    """
+    norms = np.linalg.norm(np.asarray(q_points, dtype=float), axis=1)
+    q_min, q_max = norms.min(), norms.max()
+    delta = (q_max - q_min) / (num_q_bins - 1)
+    edges = np.linspace(q_min - delta / 2, q_max + delta / 2, num_q_bins + 1)
+    centre = 0.5 * (edges[1:] + edges[:-1])
+    index = np.clip(np.digitize(norms, edges) - 1, 0, num_q_bins - 1)
+    count = np.bincount(index, minlength=num_q_bins)
+    q_mean = np.full(num_q_bins, np.nan)
+    q_rms = np.full(num_q_bins, np.nan)
+    for b in np.flatnonzero(count):
+        q_mean[b] = norms[index == b].mean()
+        q_rms[b] = np.sqrt((norms[index == b] ** 2).mean())
+    return centre, q_mean, q_rms, count
+
+
+def average_samples(samples):
+    """Equal-weight average of raw Dynasor samples computed on the same q-points.
+
+    Every correlation function is linear in the per-window data, so the mean
+    of equally long blocks equals the result of one pass over all of them.
+    """
+    first = samples[0]
+    fixed = ("q_points", "time", "omega")
+    for other in samples[1:]:
+        for key in fixed:
+            if not np.allclose(getattr(other, key), getattr(first, key)):
+                raise ValueError(f"blocks disagree on '{key}'")
+    data = {}
+    for key in first._data_keys:
+        if key in fixed:
+            data[key] = getattr(first, key)
+        else:
+            data[key] = np.mean([getattr(s, key) for s in samples], axis=0)
+    sim = dict(first._metadata["simulation_data"])
+    if "number_of_frames" in sim:
+        sim["number_of_frames"] = int(sum(
+            s._metadata["simulation_data"]["number_of_frames"] for s in samples))
+    return type(first)(data, simulation_data=sim, history=first._metadata.get("history"))
+
+
 def compute_and_save_sqw(
     traj,
     dt_fs,
@@ -83,6 +135,7 @@ def compute_and_save_sqw(
     window_size=2000,
     window_step=200,
     num_q_bins=30,
+    block_trajs=None,
 ):
     """Run Dynasor on an already-opened trajectory and write the npz outputs.
 
@@ -101,6 +154,16 @@ def compute_and_save_sqw(
                   trajectory in fs (Dynasor multiplies by ``traj.frame_step``).
     prefix      : output file prefix, e.g. ``glycine_amber99sb_300K``.
     output_dir  : directory for the npz files (created if missing).
+    block_trajs : optional list of trajectory objects, one per contiguous time
+                  block of the same run. Dynasor then runs once per block on
+                  one shared set of q-points; the saved full-run result is the
+                  block average, and the per-block incoherent F(q,t) are added
+                  to the arrays file (``Fqt_incoh_blocks`` etc.) for block
+                  error estimates. ``traj`` is then used only for the cell.
+
+    The arrays file also holds, per q-bin, ``q_norms`` (Dynasor's bin centre),
+    ``q_mean``, ``q_rms`` and ``q_count`` of the contributing q-vectors (see
+    :func:`bin_q_statistics`), and ``Fqt_incoh_<type>`` for every atom type.
 
     Returns
     -------
@@ -125,14 +188,29 @@ def compute_and_save_sqw(
     )
     logger.info(f"    Nyquist frequency: {np.pi / dt_fs * radians_per_fs_to_meV:.1f} meV")
 
-    sample_raw = compute_dynamic_structure_factors(
-        traj,
+    def run(one_traj):
+        return compute_dynamic_structure_factors(
+            one_traj,
         q_points=q_points,
         dt=dt_fs,
         window_size=window_size,
         window_step=window_step,
         calculate_incoherent=True,
     )
+
+    block_averaged = []
+    if block_trajs:
+        raw_blocks = []
+        for i, block in enumerate(block_trajs):
+            logger.info(f"  Block {i + 1}/{len(block_trajs)}")
+            raw = run(block)
+            raw_blocks.append(raw)
+            block_averaged.append(
+                get_spherically_averaged_sample_binned(raw, num_q_bins=num_q_bins))
+        sample_raw = average_samples(raw_blocks)
+        del raw_blocks
+    else:
+        sample_raw = run(traj)
 
     sample_averaged = get_spherically_averaged_sample_binned(sample_raw, num_q_bins=num_q_bins)
 
@@ -148,10 +226,15 @@ def compute_and_save_sqw(
     if sample_neutron is not None:
         sample_neutron.write_to_npz(os.path.join(output_dir, f"{prefix}_sqw_neutron.npz"))
 
-    arrays_path = os.path.join(output_dir, f"{prefix}_sqw_arrays.npz")
-    np.savez(
-        arrays_path,
+    q_centre, q_mean, q_rms, q_count = bin_q_statistics(sample_raw.q_points, num_q_bins)
+    if not np.allclose(q_centre, sample_averaged.q_norms):
+        raise RuntimeError("q-bin centres disagree with Dynasor's spherical average")
+
+    arrays = dict(
         q_norms=sample_averaged.q_norms,
+        q_mean=q_mean,
+        q_rms=q_rms,
+        q_count=q_count,
         omega_rad_per_fs=sample_averaged.omega,
         omega_meV=omega_meV,
         time_fs=sample_averaged.time,
@@ -160,6 +243,15 @@ def compute_and_save_sqw(
         Fqt_coh=sample_averaged.Fqt_coh,
         Fqt_incoh=sample_averaged.Fqt_incoh,
     )
+    per_type = [k for k in sample_averaged._data_keys if k.startswith("Fqt_incoh_")]
+    for key in per_type:
+        arrays[key] = np.asarray(getattr(sample_averaged, key))
+    if block_averaged:
+        for key in ["Fqt_incoh"] + per_type:
+            arrays[f"{key}_blocks"] = np.array([getattr(b, key) for b in block_averaged])
+
+    arrays_path = os.path.join(output_dir, f"{prefix}_sqw_arrays.npz")
+    np.savez(arrays_path, **arrays)
 
     logger.info(f"  Complete: {prefix}")
     return sample_averaged, arrays_path

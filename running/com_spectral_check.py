@@ -15,6 +15,7 @@ Writes com_spectral_check.png / .npz into <run>/07_analyze_results/.
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -28,8 +29,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from pipeline import HBAR_MEV_PS, PEPTIDE_SELECTION, _fit_D, _fit_gamma
-from plot_species_cut import A2_PS_TO_CM2_S, _block_d, hwhm, sqe_from_fqt
+from pipeline import (HBAR_MEV_PS, PEPTIDE_SELECTION, _block_d, _fit_D, _fit_gamma,
+                      q_fit_values)
+from plot_species_cut import A2_PS_TO_CM2_S, hwhm, sqe_from_fqt
 
 
 def unwrapped(run, cache):
@@ -41,7 +43,8 @@ def unwrapped(run, cache):
     prod = run / "05_production_md"
     u = mda.Universe(str(prod / "prod.tpr"), str(prod / "prod.xtc"))
     sol = u.select_atoms(PEPTIDE_SELECTION)
-    _, group = np.unique(sol.resindices, return_inverse=True)
+    # Topology molecules, not residues: a dipeptide is two residues.
+    _, group = np.unique(sol.molnums, return_inverse=True)
     mass = sol.masses
     mtot = np.bincount(group, weights=mass)
     is_h = np.array([n.upper().startswith("H") for n in sol.names]) & (mass < 1.5)
@@ -66,15 +69,21 @@ def unwrapped(run, cache):
     return com, h, float(u.trajectory.dt)
 
 
-def fs_windowed(x, q_points, window, step, origins_per_window=1):
+def fs_windowed(x, q_points, window, step, origins_per_window=1, blocks=None):
     """F_s(q,t) per q-vector, normalised to 1, dynasor windowing.
 
     origins_per_window=1 reproduces dynasor (first frame of each window is the
     only time origin). Larger values add evenly spaced origins for statistics.
+    blocks=(n_blocks, block_frames) restarts the windows at each time block,
+    as the block-wise Dynasor run of the pipeline does.
     """
     n = x.shape[0]
     stride = max(1, step // origins_per_window)
-    starts = np.arange(0, n - window, stride)
+    if blocks and blocks[0] > 1 and blocks[1]:
+        starts = np.concatenate([k * blocks[1] + np.arange(0, blocks[1] - window + 1, stride)
+                                 for k in range(blocks[0])])
+    else:
+        starts = np.arange(0, n - window, stride)
     out = np.zeros((len(q_points), window + 1))
     qt = q_points.T.astype(np.float32)
     for s in starts:
@@ -105,33 +114,43 @@ def main():
     a = p.parse_args()
 
     run = a.run.resolve()
-    tag = run.name
-    sqw = run / "06_compute_sqw"
-    arr = np.load(sqw / f"{tag}_solute_sqw_arrays.npz")
-    raw = np.load(sqw / f"{tag}_solute_sqw_raw.npz", allow_pickle=True)
+    outdir = run / "07_analyze_results"
+    meta = json.loads((outdir / "results.json").read_text())
+    if not meta["config"].get("selection"):
+        sys.exit("07_analyze_results/ does not hold a solute-only analysis")
+    cfg = meta["config"]
+    name = cfg.get("sequence") or cfg.get("molecule")
+    tag = f"{name} / {cfg.get('forcefield')} / {cfg.get('water_model')} / {cfg.get('temperature'):g} K"
+    arrays_path = Path(meta["arrays_npz"])
+    arr = np.load(arrays_path)
+    raw = np.load(str(arrays_path).replace("_sqw_arrays.npz", "_sqw_raw.npz"), allow_pickle=True)
     q_points = raw["data_dict"].item()["q_points"]
     hist = raw["metadata"].item()["history"][0]
     window, step = hist["window_size"], hist["window_step"]
-    q, t, w, e = arr["q_norms"], arr["time_fs"], arr["omega_rad_per_fs"], arr["omega_meV"]
-    outdir = run / "07_analyze_results"
-
+    q_c, t, w, e = arr["q_norms"], arr["time_fs"], arr["omega_rad_per_fs"], arr["omega_meV"]
+    # q_c: Dynasor's bin centres (used only to assign q-vectors to bins);
+    # q: the rms |q| actually represented in each bin (used in every fit).
+    q, _ = q_fit_values(arrays_path, arr)
+    # Dynasor ran per time block: reproduce its window origins exactly.
+    sqw_meta = meta.get("sqw", {})
+    n_blocks, block_frames = sqw_meta.get("n_blocks", 1), sqw_meta.get("block_frames")
     com, h, dt_ps = unwrapped(run, a.cache or outdir / "solute_unwrapped.npz")
 
     f = {}
     f["H, dynasor"] = arr["Fqt_incoh_H"] / arr["Fqt_incoh_H"][:, :1]
-    fh, nwin = fs_windowed(h, q_points, window, step)
-    f["H, this script"] = bin_q(q_points, fh, q)
-    f["COM, same windows"] = bin_q(q_points, fs_windowed(com, q_points, window, step)[0], q)
+    fh, nwin = fs_windowed(h, q_points, window, step, blocks=(n_blocks, block_frames))
+    f["H, this script"] = bin_q(q_points, fh, q_c)
+    f["COM, same windows"] = bin_q(q_points, fs_windowed(com, q_points, window, step, blocks=(n_blocks, block_frames))[0], q_c)
     f[f"COM, {a.origins} origins/window"] = bin_q(
-        q_points, fs_windowed(com, q_points, window, step, a.origins)[0], q)
+        q_points, fs_windowed(com, q_points, window, step, a.origins, blocks=(n_blocks, block_frames))[0], q_c)
     f[f"H, {a.origins} origins/window"] = bin_q(
-        q_points, fs_windowed(h, q_points, window, step, a.origins)[0], q)
+        q_points, fs_windowed(h, q_points, window, step, a.origins, blocks=(n_blocks, block_frames))[0], q_c)
 
     check = np.nanmax(np.abs(f["H, this script"] - f["H, dynasor"]))
     print(f"\n{nwin} windows of {window} frames. Implementation check, "
           f"max |F_H(this) - F_H(dynasor)| = {check:.2e}")
 
-    d_blocks = _block_d(com, dt_ps, 5, (20.0, 200.0))
+    d_blocks = _block_d(com, dt_ps, 5)
     d_msd, d_msd_err = d_blocks.mean(), d_blocks.std(ddof=1) / np.sqrt(5)
     print(f"COM MSD: D = {d_msd*1e5:.3f} +/- {d_msd_err*1e5:.3f} e-5 cm^2/s\n")
 
@@ -157,10 +176,10 @@ def main():
     fig, (ax, ax2) = plt.subplots(1, 2, figsize=(13, 5), dpi=150)
     sel = (q > 1e-6) & (q ** 2 <= 4.0)
     q2 = q ** 2
-    ax.plot(q2[sel], gamma[kh][sel], "o", color="tab:red", label="glycine H atoms")
-    ax.plot(q2[sel], gamma[kc][sel], "o", color="tab:green", label="glycine COM")
+    ax.plot(q2[sel], gamma[kh][sel], "o", color="tab:red", label=f"{name} H atoms")
+    ax.plot(q2[sel], gamma[kc][sel], "o", color="tab:green", label=f"{name} COM")
     ax.plot(q2[sel], gamma["COM, same windows"][sel], "x", color="tab:green", alpha=0.6,
-            label="glycine COM, one origin per window (as dynasor)")
+            label=f"{name} COM, one origin per window (as dynasor)")
     x = np.linspace(0, 4, 50)
     slope = HBAR_MEV_PS * d_msd / A2_PS_TO_CM2_S
     ax.plot(x, slope * x, "-", color="k", lw=1.2,
@@ -179,7 +198,7 @@ def main():
     ax2.plot([], [], ":", color="gray", label="exp(-D_MSD Q^2 t)")
     ax2.set_xlim(0, 30); ax2.set_ylim(1e-3, 1.2)
     ax2.set_xlabel("t (ps)"); ax2.set_ylabel("F_s(Q,t) / F_s(Q,0)")
-    ax2.set_title("Glycine H vs glycine COM"); ax2.grid(alpha=0.25); ax2.legend(fontsize=7.5)
+    ax2.set_title(f"{name}: H vs COM"); ax2.grid(alpha=0.25); ax2.legend(fontsize=7.5)
     fig.tight_layout()
     out = outdir / "com_spectral_check.png"
     fig.savefig(out, dpi=150, bbox_inches="tight")
