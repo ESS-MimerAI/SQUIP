@@ -1,0 +1,11 @@
+{
+  "sequence": "AG",
+  "temperature": 300.0,
+  "nmol": 50,
+  "box_nm": 5.4,
+  "prod_ns": 10.0,
+  "forcefield": "amber99sb",
+  "reproducible": false,
+  "water_model": "tip4pew",
+  "seed": 29332870
+}

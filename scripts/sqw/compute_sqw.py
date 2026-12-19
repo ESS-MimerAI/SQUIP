@@ -191,12 +191,12 @@ def compute_and_save_sqw(
     def run(one_traj):
         return compute_dynamic_structure_factors(
             one_traj,
-        q_points=q_points,
-        dt=dt_fs,
-        window_size=window_size,
-        window_step=window_step,
-        calculate_incoherent=True,
-    )
+            q_points=q_points,
+            dt=dt_fs,
+            window_size=window_size,
+            window_step=window_step,
+            calculate_incoherent=True,
+        )
 
     block_averaged = []
     if block_trajs:

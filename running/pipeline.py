@@ -26,6 +26,7 @@ The same stage functions are wrapped by running/tasks.py for TaskBlaster.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -81,6 +82,47 @@ HBAR_MEV_PS = 0.6582119514
 # enter the D fit or the q-range check. Real |q| starts at 2*pi/L ~ 0.12 1/A.
 Q_ZERO_TOL = 1e-6
 XI_YEH_HUMMER = 2.837297
+
+
+THREE_TO_ONE = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q", "GLU": "E",
+    "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F",
+    "PRO": "P", "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+}
+# Side chains that carry a net charge at neutral pH. They need counter-ions,
+# which changes the system and its scattering; that case is untested.
+CHARGED_RESIDUES = frozenset("DEKRH")
+
+
+def normalise_sequence(text, allow_charged=False):
+    """'Ala-Gly', 'ala gly' or 'AG' -> 'AG'. Raises ValueError on anything else."""
+    raw = str(text).strip()
+    parts = [p for p in re.split(r"[-\s_]+", raw) if p]
+    if len(parts) > 1 or (len(raw) == 3 and raw.upper() in THREE_TO_ONE):
+        unknown = [p for p in parts if p.upper() not in THREE_TO_ONE]
+        if unknown:
+            raise ValueError(f"unknown residue name(s) {unknown} in '{text}'")
+        seq = "".join(THREE_TO_ONE[p.upper()] for p in parts)
+    else:
+        seq = raw.upper()
+        unknown = sorted(set(seq) - set(THREE_TO_ONE.values()))
+        if unknown or not seq:
+            raise ValueError(f"'{text}' is not a sequence of standard amino acids "
+                             f"(unknown: {unknown})")
+    if len(seq) < 2:
+        raise ValueError(f"'{text}' is a single amino acid; only chains of two or more "
+                         "standard residues can be built (see ADD_LEUCINE.md)")
+    charged = sorted(set(seq) & CHARGED_RESIDUES)
+    if charged and not allow_charged:
+        raise ValueError(f"'{text}' contains charged residue(s) {charged}; these need "
+                         "counter-ions and are not supported yet")
+    return seq
+
+
+def default_seed(sequence, forcefield, water_model, temperature, replicate=0):
+    """Stable seed for a state point: same request -> same seed, on any machine."""
+    key = f"{sequence}|{forcefield}|{water_model}|{float(temperature):g}|{int(replicate)}"
+    return 10_000_000 + int(hashlib.sha256(key.encode()).hexdigest(), 16) % 90_000_000
 
 
 @dataclass
@@ -177,6 +219,11 @@ class RunConfig:
         sel = self.selection.strip()
         sel_tag = "" if not sel else ("_solute" if sel in ("not resname SOL", PEPTIDE_SELECTION) else "_sel")
         return f"{self.solute_label}_{self.forcefield}_{self.water_model}_{self.temperature:g}K{sel_tag}"
+
+    @property
+    def run_id(self):
+        """Unique name of a run: the tag plus what the tag leaves out."""
+        return f"{self.tag}_n{self.nmol}_L{self.box_nm_eff:g}nm_s{self.seed}"
 
     @property
     def nsteps_prod(self):
@@ -669,18 +716,70 @@ def npt_equilibrate(cfg, workdir, nvt_result):
     times = np.array([u.trajectory[i].time for i in range(n // 2, n)])
     dims = np.array([u.trajectory[i].dimensions[:3].copy() for i in range(n // 2, n)])
     mean_box_nm = (dims.mean(axis=0) / 10.0).tolist()
-    # Convergence gate: a still-drifting box means the mean is not the equilibrium
-    # box (200 ps NPT gave productions from -47 to +32 bar). Require |dL/dt| < 0.01 nm/ns.
-    drift = np.polyfit(times, dims[:, 0] / 10.0, 1)[0] * 1000.0  # nm/ns
-    logger.info("Mean NPT box (2nd half): %s nm ; Lx drift %.4f nm/ns",
-                [f"{v:.5f}" for v in mean_box_nm], drift)
-    if abs(drift) > 0.01:
+    # Convergence gate. A box that is still equilibrating moves one way from the
+    # start, so the means of the two halves of the run (after NPT_SKIP_PS) differ.
+    # The limit is the box change equivalent to ~50 bar (water compressibility,
+    # 5.3 nm box); over 23 converged 1 ns runs the difference has rms 0.0011 nm
+    # and maximum 0.0029 nm. The fitted slope is slow-fluctuation dominated at
+    # this length and is recorded for information only.
+    t_all = np.array([ts.time for ts in u.trajectory])
+    lx_all = np.array([ts.dimensions[0] / 10.0 for ts in u.trajectory])
+    half_diff = box_half_mean_difference(t_all, lx_all)
+    drift, drift_sigma = box_drift(times, dims[:, 0] / 10.0)
+    logger.info("Mean NPT box (2nd half): %s nm ; half-mean difference %+.4f nm "
+                "(limit %.4f) ; Lx drift %.4f +/- %.4f nm/ns (not gating)",
+                [f"{v:.5f}" for v in mean_box_nm], half_diff, NPT_HALF_MEAN_MAX_NM,
+                drift, drift_sigma)
+    if abs(half_diff) > NPT_HALF_MEAN_MAX_NM:
         raise RuntimeError(
-            f"NPT box not converged (Lx drift {drift:.4f} nm/ns > 0.01); "
+            f"NPT box not converged (half-mean difference {half_diff:+.4f} nm, "
+            f"limit {NPT_HALF_MEAN_MAX_NM} nm); "
             "extend NPT equilibration before taking the mean box")
     return {"gro": str(workdir / "npt.gro"), "cpt": str(workdir / "npt.cpt"),
             "top": nvt_result["top"], "density": rho, "mean_box_nm": mean_box_nm,
-            "box_drift_nm_per_ns": float(drift)}
+            "box_half_mean_difference_nm": float(half_diff),
+            "box_drift_nm_per_ns": float(drift),
+            "box_drift_sigma_nm_per_ns": float(drift_sigma)}
+
+
+NPT_SKIP_PS = 100.0            # start of the NPT run left out of the convergence test
+NPT_HALF_MEAN_MAX_NM = 0.004   # ~50 bar equivalent for a 5.3 nm aqueous box
+
+
+def box_half_mean_difference(times_ps, length_nm, skip_ps=NPT_SKIP_PS):
+    """Mean box length of the later half minus the earlier half, after skip_ps (nm)."""
+    t = np.asarray(times_ps, dtype=float)
+    y = np.asarray(length_nm, dtype=float)
+    keep = t >= t[0] + skip_ps
+    t, y = t[keep], y[keep]
+    if len(t) < 4:
+        raise RuntimeError("NPT trajectory too short for the box convergence test")
+    mid = 0.5 * (t[0] + t[-1])
+    return float(y[t >= mid].mean() - y[t < mid].mean())
+
+
+def box_drift(times_ps, length_nm):
+    """Linear drift of the box length (nm/ns) and its standard error.
+
+    The error accounts for the correlation between frames: the residuals'
+    integrated autocorrelation time sets the effective number of samples.
+    """
+    t = np.asarray(times_ps, dtype=float)
+    y = np.asarray(length_nm, dtype=float)
+    coeff = np.polyfit(t, y, 1)
+    r = y - np.polyval(coeff, t)
+    n = len(r)
+    ac = np.correlate(r, r, "full")[n - 1:]
+    tau = 0.5
+    if ac[0] > 0:
+        ac = ac / ac[0]
+        below = np.nonzero(ac <= 0)[0]
+        cut = below[0] if len(below) else n
+        tau = 0.5 + float(ac[1:cut].sum())
+    n_eff = max(n / (2.0 * tau), 3.0)
+    span = t[-1] - t[0]
+    sigma = r.std() * np.sqrt(12.0 / n_eff) / span if span > 0 else float("inf")
+    return float(coeff[0] * 1000.0), float(sigma * 1000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1423,6 +1522,94 @@ def analyze_results(cfg, workdir, sqw_result):
                            "(results.json saved)")
     return {"results_json": str(results_path), "D_total_cm2_s": d_tot,
             "D_H_cm2_s": d_h, "D_total_m2_s": d_tot * CM2_PER_S_TO_M2_PER_S}
+
+
+# ---------------------------------------------------------------------------
+# Stages 8-10 (TaskBlaster route): species split, row check, HDF5 export.
+# They take the results of both analyses explicitly, so they do not depend on
+# the two analyses sharing a directory.
+# ---------------------------------------------------------------------------
+
+HARD_CHECKS = ("f_incoh_t0_matches_norm", "q_range_covers_qens")
+
+
+def species_stage(cfg, workdir, all_sqw, solute_sqw):
+    """Total, all-H, water-H and solute-H partials from the two Dynasor results."""
+    _add_scripts_sqw_to_path(cfg.project_root)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    species = species_partials(all_sqw["arrays_npz"], solute_sqw["arrays_npz"],
+                               (cfg.fit_start_ps, cfg.fit_end_ps), cfg.q_max_fit)
+    path = workdir / "species.json"
+    _write(path, json.dumps(_jsonable(species), indent=2, default=_json_default))
+    if "error" in species:
+        raise RuntimeError(f"Species partials: {species['error']} "
+                           f"({species['compatibility']}); see {path}")
+    return {"species_json": str(path),
+            **{f"D_{k}_m2_s": species[k]["D_block_mean_cm2_s"] * 1e-4
+               for k in ("total", "all_H", "water_H", "solute_H")}}
+
+
+def row_problems(all_results, solute_results, species):
+    """Reasons why a run is not a complete dataset row (empty list = complete)."""
+    bad = []
+    for name, r in (("all-atom", all_results), ("solute", solute_results)):
+        for c in HARD_CHECKS:
+            if not r["checks"].get(c):
+                bad.append(f"{name} analysis: check {c} failed")
+        n = (r.get("solute_com_msd") or {}).get("n_molecules")
+        if n != r["config"]["nmol"]:
+            bad.append(f"{name} analysis: {n} solute molecules found, "
+                       f"expected {r['config']['nmol']}")
+        if r.get("n_blocks", 1) < 2:
+            bad.append(f"{name} analysis: no block errors")
+    if not species or "error" in species:
+        bad.append("species split: " + str((species or {}).get("error", "missing")))
+    else:
+        for k in ("total", "all_H", "water_H", "solute_H"):
+            if k not in species or species[k].get("D_block_sem_cm2_s") is None:
+                bad.append(f"species split: {k} missing or without block error")
+    return bad
+
+
+def row_check_stage(cfg, workdir, all_result, solute_result, species_result):
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    load = lambda p: json.loads(Path(p).read_text())  # noqa: E731
+    bad = row_problems(load(all_result["results_json"]), load(solute_result["results_json"]),
+                       load(species_result["species_json"]))
+    _write(workdir / "row_check.json", json.dumps({"complete": not bad, "problems": bad}, indent=2))
+    if bad:
+        raise RuntimeError("Row is not complete: " + "; ".join(bad))
+    return {"complete": True}
+
+
+def export_hdf5_stage(cfg, workdir, system, npt_result, prod_result, all_sqw, solute_sqw,
+                      all_result, solute_result, species_result, row_check):
+    """One HDF5 file for the run; also copied to <project>/running/results/."""
+    if not row_check.get("complete"):
+        raise RuntimeError("row check did not pass; refusing to export")
+    _add_scripts_sqw_to_path(cfg.project_root)
+    from build_hdf5 import build_run_file
+
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / f"{cfg.run_id}.h5"
+    build_run_file(
+        out, run_id=cfg.run_id,
+        all_results=all_result["results_json"], solute_results=solute_result["results_json"],
+        species=species_result["species_json"],
+        all_arrays=all_sqw["arrays_npz"], solute_arrays=solute_sqw["arrays_npz"],
+        neutron_npz=all_sqw.get("neutron_npz"),
+        prepare=system, npt=npt_result, prod=prod_result,
+        msd_dir=Path(all_result["results_json"]).parent,
+        extra={"taskblaster_task_dir": str(workdir)})
+    results_dir = Path(cfg.project_root) / "running" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    final = results_dir / out.name
+    shutil.copy2(out, final)
+    logger.info("HDF5 written: %s", final)
+    return {"hdf5": str(final), "hdf5_task_copy": str(out)}
 
 
 # ---------------------------------------------------------------------------

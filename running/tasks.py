@@ -71,3 +71,19 @@ def compute_sqw(prod_result, params):
 
 def analyze_results(sqw_result, params):
     return pipeline.analyze_results(_cfg(params), os.getcwd(), sqw_result)
+
+
+def species(all_sqw, solute_sqw, params):
+    return pipeline.species_stage(_cfg(params), os.getcwd(), all_sqw, solute_sqw)
+
+
+def row_check(all_result, solute_result, species_result, params):
+    return pipeline.row_check_stage(_cfg(params), os.getcwd(), all_result,
+                                    solute_result, species_result)
+
+
+def export_hdf5(system, npt_result, prod_result, all_sqw, solute_sqw, all_result,
+                solute_result, species_result, row_check_result, params):
+    return pipeline.export_hdf5_stage(
+        _cfg(params), os.getcwd(), system, npt_result, prod_result, all_sqw, solute_sqw,
+        all_result, solute_result, species_result, row_check_result)
