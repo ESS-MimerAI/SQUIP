@@ -82,28 +82,56 @@ def _load_sqw_arrays(npz_path):
     }
 
 
-def plot_sqw_heatmap(npz_path, title, output_path, energy_max=5.0):
-    arrays = _load_sqw_arrays(npz_path)
-    q_norms = arrays["q_norms"]
-    omega_meV = arrays["omega_meV"]
-    sqw_incoh = arrays["sqw_incoh"]
+def plot_sqw_heatmap(npz_path, title, output_path, energy_max=5.0, decades=4.0):
+    """Two views of S_incoh(Q, E) for E >= 0.
 
-    fig, ax = plt.subplots(figsize=(8, 5), dpi=150)
+    Left: intensity on a logarithmic colour scale spanning `decades` below the
+    maximum. On a linear scale the map looks empty, because the quasielastic
+    peak at low Q is orders of magnitude higher than everything else.
+    Right: each Q column divided by its own maximum, linear colour scale, which
+    shows how the line broadens with Q.
+
+    The Q = 0 bin is left out: it holds no dynamics (F(0, t) is constant).
+    """
+    from matplotlib.colors import LogNorm
+
+    arrays = _load_sqw_arrays(npz_path)
+    q_norms = np.asarray(arrays["q_norms"], dtype=float)
+    omega_meV = np.asarray(arrays["omega_meV"], dtype=float)
+    sqw_incoh = np.asarray(arrays["sqw_incoh"]).real
 
     mask_w = (omega_meV >= 0) & (omega_meV <= energy_max)
-    mask_q = ~np.isnan(q_norms)
+    mask_q = np.isfinite(q_norms) & (q_norms > 1e-6)
+    q = q_norms[mask_q]
+    energy = omega_meV[mask_w]
+    s = sqw_incoh[np.ix_(mask_q, mask_w)]
 
-    im = ax.pcolormesh(
-        q_norms[mask_q],
-        omega_meV[mask_w],
-        sqw_incoh[np.ix_(mask_q, mask_w)].T,
-        cmap="hot_r",
-        shading="auto",
-    )
-    ax.set_xlabel("|q| (rad/Angstrom)")
-    ax.set_ylabel("hbar*omega (meV)")
-    ax.set_title(title)
-    plt.colorbar(im, ax=ax, label="S_incoh(q,w)")
+    positive = s[s > 0]
+    vmax = float(positive.max()) if positive.size else 1.0
+    vmin = vmax / 10.0 ** decades
+    s_log = np.clip(s, vmin, None)          # noise and small negatives -> floor
+
+    peak = s.max(axis=1, keepdims=True)
+    s_norm = np.divide(s, peak, out=np.zeros_like(s), where=peak > 0)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8), dpi=150, sharey=True)
+
+    im1 = ax1.pcolormesh(q, energy, s_log.T, cmap="inferno",
+                         norm=LogNorm(vmin=vmin, vmax=vmax), shading="nearest")
+    ax1.set_title("log intensity")
+    fig.colorbar(im1, ax=ax1, label="S_incoh(Q, E)  (arb. units)")
+
+    im2 = ax2.pcolormesh(q, energy, s_norm.T, cmap="inferno",
+                         vmin=0.0, vmax=1.0, shading="nearest")
+    ax2.contour(q, energy, s_norm.T, levels=[0.5], colors="white", linewidths=1.0)
+    ax2.set_title("each Q normalised to its peak (white line: half maximum)")
+    fig.colorbar(im2, ax=ax2, label="S_incoh(Q, E) / S_incoh(Q, 0)")
+
+    for ax in (ax1, ax2):
+        ax.set_xlabel("Q (1/Angstrom)")
+        ax.set_ylim(0.0, energy_max)
+    ax1.set_ylabel("E = hbar*omega (meV)")
+    fig.suptitle(title)
     fig.tight_layout()
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
