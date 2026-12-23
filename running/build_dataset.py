@@ -38,6 +38,7 @@ EXTRA_ROWS = [
     "AA_amber99sb_tip4pew_350K_n50_L5.4nm_s51013733",
     "GG_amber99sb_tip4pew_300K_n50_L5.4nm_s12339023",   # independent repeat of point 5
     "GG_amber99sb_tip4pew_350K_n50_L5.4nm_s45957469",   # independent repeat of point 6
+    "GG_amber99sb_tip4pew_300K_n50_L5.4nm_s40473947",   # GROMACS 2026.4 version check
 ]
 
 

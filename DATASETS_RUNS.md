@@ -725,3 +725,56 @@ combined block standard errors:
 - The cause of the 350 K discrepancy is not identified. The two systems
   differ by 24 waters (0.5%) and 0.008 nm in box; the repeat has more water
   and is slower, which is the opposite of a simple concentration effect.
+
+### GROMACS 2026.4 version check (2026-12-23)
+
+GROMACS was updated from 2024.4 to 2026.4 (`/opt/gromacs-2026.4`, CPU only,
+thread-MPI, AVX-512, as before; 2024.4 remains at `/opt/gromacs`). The
+pipeline uses whichever `gmx` is on the path, so new runs use 2026.4. To
+check that the version does not shift the results, Gly-Gly at 300 K was run
+once more with 2026.4: `python running/squip_run.py Gly-Gly 300 --replicate 1`,
+run `GG_amber99sb_tip4pew_300K_n50_L5.4nm_s40473947`, 10 ns, through
+TaskBlaster. All gates passed and the row check is complete.
+
+D in 10⁻⁹ m²/s; the last column compares the 2026.4 run with the mean of the
+two 2024.4 runs, in percent and in combined block standard errors:
+
+| Quantity | 2024.4, s20261305 | 2024.4, s12339023 | 2026.4, s40473947 | 2026.4 vs 2024.4 mean |
+|---|---|---|---|---|
+| Total | 1.978 ± 0.003 | 1.980 ± 0.011 | 1.988 ± 0.007 | +0.5% (1.0σ) |
+| All H | 2.076 ± 0.004 | 2.079 ± 0.011 | 2.085 ± 0.007 | +0.3% (0.8σ) |
+| Water H | 2.183 ± 0.005 | 2.185 ± 0.011 | 2.188 ± 0.007 | +0.2% (0.5σ) |
+| Solute H | 0.835 ± 0.010 | 0.851 ± 0.013 | 0.860 ± 0.016 | +2.1% (1.0σ) |
+| Water O (MSD) | 2.256 ± 0.009 | 2.252 ± 0.006 | 2.242 ± 0.006 | −0.5% (1.4σ) |
+| Solute COM (MSD) | 0.526 ± 0.006 | 0.517 ± 0.006 | 0.529 ± 0.016 | +1.4% (0.4σ) |
+
+| | 2024.4, s20261305 | 2024.4, s12339023 | 2026.4, s40473947 |
+|---|---|---|---|
+| Waters | 4870 | 4848 | 4857 |
+| Production box (nm) | 5.3269 | 5.3188 | 5.3218 |
+| NPT density (kg/m³) | not stored | 1036.70 | 1036.68 |
+| Production mean T (K) | 300.06 | 300.20 | 300.04 |
+| Production mean P (bar) | 7.2 ± 6.8 | 16.9 ± 6.5 | 19.3 ± 6.3 |
+
+- **No shift from the version change.** Every D is within 1.4 block standard
+  errors of the 2024.4 mean, and within the 300 K run-to-run scatter already
+  seen (water about 0.2–0.5%, solute 2–3%).
+- **Spectra.** The neutron-weighted incoherent S(Q,ω) differs from the mean
+  of the two 2024.4 runs by 0.9% rms (bins above 10⁻³ of the maximum); the
+  two 2024.4 runs differ from each other by 1.5%. Γ(Q) differs by at most
+  3.9%, against 7.0% between the 2024.4 runs.
+- **Settings.** The expanded parameter files (`mdout.mdp`) of the NPT and
+  production steps are identical between versions apart from the seeds and
+  four options new in 2026, all inactive (`nnpot-active`, `fmm-backend`,
+  `init-lambda-counts`, `init-wl-histogram-counts`).
+- **Force-field files.** `amber99sb-ildn.ff` differs only in the order of one
+  bond line in two residue entries and a citation comment; `charmm27.ff` only
+  in nucleic-acid dihedrals; the water models are identical.
+- NPT half-mean box difference −0.0002 nm (limit 0.004 nm).
+- The run shared the machine with another job and made 71 ns/day, against
+  about 100 ns/day on the idle machine. This does not affect the result.
+
+Decision: the existing 2024.4 rows are kept and nothing else is rerun. Each
+row records its GROMACS version (`/metadata/md` attribute `engine`). The run
+is kept as a third Gly-Gly 300 K replicate and is row 18 of
+`squip_dataset_v0.h5`.
